@@ -93,6 +93,8 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_RMAP_SLOT (1824ULL << 20) // 1824..1952 MB
 #define OFF_RMAP_PREV (1952ULL << 20) // 1952..1984 MB
 #define OFF_RMAP_FRAME (1984ULL << 20) // 1984..2016 MB
+// Per shared block, the views whose lookup tables hold it, a bit each: a kill takes it out of just those.
+#define OFF_HASH_MEMBERS (2016ULL << 20) // 2016..2048 MB
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
@@ -186,7 +188,31 @@ _Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OF
 _Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_NOTE_RING, "OFF_SMC_HITS runs past OFF_NOTE_RING");
 _Static_assert((NOTE_RING_CAP & NOTE_RING_MASK) == 0, "NOTE_RING_CAP must be a power of two");
 _Static_assert(OFF_NOTE_RING + (uint64_t)NOTE_RING_CAP * sizeof(uint32_t) <= OFF_NOTE_SUMMARY, "OFF_NOTE_RING runs past OFF_NOTE_SUMMARY");
-_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_HASH, "OFF_NOTE_SUMMARY runs past OFF_HASH");
+// What host and monitor share to fill a view's lookup table from either side, EL1 rw. The lock word, then slots used per view.
+#define OFF_HVSHARE ((1000ULL << 20) + (512ULL << 10))
+_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_HVSHARE, "OFF_NOTE_SUMMARY runs past OFF_HVSHARE");
+// The lookup tables again, EL1 writable, in the private slot's third gigabyte: EL0 reads them where they are, and no mapping can be
+// EL0 read-only and EL1 writable at once. Only the monitor's inserts use it.
+#define HASH_ALIAS_VA (PRIV_VA + (2ULL << 30))
+#define HVSHARE_SLOTS_USED 64 // byte offset of the u32 per view
+// Blocks the host translated, by key and rip, so that the monitor finds one another view already has without a host call. Lossy:
+// a miss asks the host. Each entry has a sequence, odd while the host writes it. Frames are pfn + 1, 0 for none.
+#define OFF_BLKIDX (1001ULL << 20)
+#define BLKIDX_ENTRIES (1u << 19)
+typedef struct {
+    uint64_t rip;
+    uint32_t key, seq;
+    uint32_t arm_word, frame0, frame1, pad; // arm_word: words from the code cache base
+} BlkIdxEntry;
+_Static_assert(sizeof(BlkIdxEntry) == 32, "BlkIdxEntry is 32 bytes");
+_Static_assert(OFF_BLKIDX + BLKIDX_ENTRIES * 32ULL <= OFF_HASH, "the block index runs past OFF_HASH");
+static inline uint32_t engine_blkidx_slot(uint32_t key, uint64_t rip) {
+    return (uint32_t)(((rip * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)key * 0xC2B2AE3D27D4EB4FULL)) >> 40) & (BLKIDX_ENTRIES - 1);
+}
+// Block keys, as translate.c makes them: below ENGINE_KEY_DOMAIN a view.
+#define ENGINE_KEY_DOMAIN 0x40000000u
+#define ENGINE_KEY_USER_FRAME (ENGINE_KEY_DOMAIN | 0x20000000u)
+#define ENGINE_KEY_FP_TRAP (1u << 26) // code for CR0.TS or EM set; frames and domains are below it
 _Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_PIC_TABLE, "vCPU contexts overlap OFF_PIC_TABLE");
 _Static_assert(OFF_PIC_TABLE + PIC_TABLE_BYTES <= OFF_CTX_END, "OFF_PIC_TABLE exceeds OFF_CTX_END");
 _Static_assert(OFF_FEX_L1 - OFF_CTX == (4ULL << 20), "OFF_FEX_L1 must remain exactly 4 MiB past OFF_CTX for vectors.s and L1 inline probes");
@@ -605,6 +631,7 @@ typedef struct {
     uint64_t msr_spec_ctrl;
     // Tier-2 x87 cross-backedge residency saved guest FPSR (restored on exit stubs & t2_sync_on_trap). Append-only.
     uint64_t t2_saved_fpsr;
+    uint64_t stat_blkidx_hits;       // translations the monitor found in the block index, with no host call
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {

@@ -463,6 +463,14 @@ public final class Engine {
             block2M(off).pointee = ipa(off) | block | attrs
             off += 2 << 20
         }
+        // The lookup tables again, EL1 writable, at HASH_ALIAS_VA: the monitor inserts into them, and EL0 only ever reads them.
+        let hashAlias = table()
+        slot(privL1, Int((kPrivVA >> 30) & 0x1FF) + 2).pointee = ipa(hashAlias) | valid
+        var aliasOff: UInt64 = 0
+        while aliasOff < UInt64(MAX_VIEWS) * UInt64(HASH_ENTRIES) * 16 {
+            slot(hashAlias, Int(aliasOff >> 21)).pointee = ipa(kOffHash + aliasOff) | block | apEL1RW | uxn | pxn
+            aliasOff += 2 << 20
+        }
         // Return stacks grow down: each slot is an unmapped guard, then the writable part.
         for cpu in 0..<UInt32(MAX_VCPUS) {
             let stacks = engine_off_rstacks(cpu)
@@ -987,6 +995,7 @@ public final class Engine {
             c.pointee.req_r.2 = result.frames.0 == ~0 ? 0 : result.frames.0 | 1
             c.pointee.req_r.3 = result.frames.1 == ~0 ? 0 : result.frames.1 | 1
             if !single {
+                tr_blkidx_note(result.key, rip, result.arm, result.frames.0, result.frames.1) // the next view to want it finds it in the monitor
                 if kind == SVC_LOOKUP_MISS {
                     // Only the source site went away on a flush. The new target can be looked up.
                     tr_hash_insert(view, rip, result.arm)
