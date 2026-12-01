@@ -330,8 +330,8 @@ final class HybridHarness {
                 engine_tally_write(handle)
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
-                    "unknown opcode", "x87: fcos", "hlt", "far return", "rdmsr 0x1b", "wrmsr 0x277",
-                    "xgetbv", "mmio form", "smsw", "BCD adjust"
+                    "unknown opcode", "x87 with an exception unmasked or pending", "hlt", "far return", "rdmsr 0x1b",
+                    "wrmsr 0x277", "mmio form", "unsupported 0F 01 register form", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
                     FileHandle.standardError.write(Data("tally lacks \(reason)\n".utf8))

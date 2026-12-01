@@ -178,6 +178,7 @@ extern bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
 extern bool tr_fpcr_merges_scalar;
 extern bool tr_has_isa_dp, tr_has_isa_i8mm;
 extern bool tr_opt_hw_popcnt, tr_opt_inline_pic;
+extern bool tr_fast_x87;
 extern bool tr_opt_dead_ymm_zero, tr_opt_sdot_gemm;
 extern bool tr_opt_sha1, tr_opt_mxcsr;
 extern _Thread_local u16 tr_dead_ymm_hi_mask;

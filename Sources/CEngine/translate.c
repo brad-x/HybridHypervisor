@@ -100,6 +100,7 @@ bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
 bool tr_fpcr_merges_scalar;
 bool tr_has_isa_dp, tr_has_isa_i8mm;
 bool tr_opt_hw_popcnt = true, tr_opt_inline_pic = true;
+bool tr_fast_x87; // x87 on cached doubles in EL0, not 80-bit: opt-in, as it rounds differently
 static bool tr_opt_poly_pic = false;
 bool tr_opt_dead_ymm_zero = true, tr_opt_sdot_gemm = true;
 bool tr_opt_sha1 = true, tr_opt_mxcsr = true;
@@ -2289,6 +2290,7 @@ static u16 aot_build_flags(void) {
     if (!tr_opt_sha1) f |= AOT_FLAG_NO_SHA1_OPT;
     if (!tr_opt_mxcsr) f |= AOT_FLAG_NO_MXCSR_OPT;
     if (tr_opt_poly_pic) f |= AOT_FLAG_POLY_PIC;
+    if (tr_fast_x87) f |= AOT_FLAG_FAST_X87;
     return f;
 }
 
@@ -5953,6 +5955,8 @@ void tr_init(const TrConfig *config) {
     tr_no_isa_dp = (no_isa_dot && !strcmp(no_isa_dot, "1"));
     const char *no_isa_i8mm = getenv("LC_HVDBT_NO_ISA_I8MM");
     tr_no_isa_i8mm = (no_isa_i8mm && !strcmp(no_isa_i8mm, "1"));
+    const char *fast_x87 = getenv("LC_HVDBT_FAST_X87");
+    tr_fast_x87 = fast_x87 && !strcmp(fast_x87, "1");
     const char *no_hw_popcnt = getenv("LC_HVDBT_NO_HW_POPCNT");
     tr_opt_hw_popcnt = !(no_hw_popcnt && !strcmp(no_hw_popcnt, "1"));
     const char *no_inline_pic = getenv("LC_HVDBT_NO_INLINE_PIC");

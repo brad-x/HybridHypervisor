@@ -76,6 +76,7 @@ typedef struct {
 #define AOT_FLAG_NO_SHA1_OPT     (1U << 3)   // LC_HVDBT_NO_SHA1_OPT=1
 #define AOT_FLAG_NO_MXCSR_OPT    (1U << 4)   // LC_HVDBT_NO_MXCSR_OPT=1
 #define AOT_FLAG_POLY_PIC        (1U << 5)   // LC_HVDBT_POLY_PIC=1
+#define AOT_FLAG_FAST_X87        (1U << 6)   // LC_HVDBT_FAST_X87=1
 
 // Record persistence priority (higher persisted first; Tier-2 never evicted by Tier-1).
 typedef enum {

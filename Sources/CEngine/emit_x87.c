@@ -1357,7 +1357,7 @@ static bool try_fast_reg(const Insn *in) {
 
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
-        if (try_fast_reg(in))
+        if (tr_fast_x87 && try_fast_reg(in))
             return;
         call_monitor(in);
         if (in->sub == 7 && in->opc == 0xE0)
@@ -1403,66 +1403,68 @@ void emit_x87(const Insn *in) {
         default:
             break;
     }
-    if ((in->sub == 1 || in->sub == 5) && reg == 0) {
-        load_fast_fp(in, in->sub == 1);
-        return;
-    }
-    if (in->sub == 3 && reg == 5) { // fld m80
-        load_m80_fast(in);
-        return;
-    }
-    if (in->sub == 3 && reg == 7) { // fstp m80
-        store_m80_fast(in, a, hi);
-        return;
-    }
-    if (in->sub == 1 && (reg == 5 || reg == 7)) { // fldcw / fnstcw
-        fcw_fast(in, a, reg == 7);
-        return;
-    }
-    if (in->sub == 5 && reg == 7) { // fnstsw m16
-        SlowList sl = {.n = 0};
-        ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-        movimm(S5, 0xC);
-        logic_reg(1, 0, 0, S1, S1, S5);
-        add_cbz(&sl, 1, 1, S1);
-        ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
-        lsr_imm(0, S0, S3, 16);
-        ubfx(0, S1, S3, 0, 3);
-        bfi(0, S0, S1, 11, 3);
-        ldst(0, 2, S0, a);
-        u32 *done = tr_cc;
-        b_rel(0);
-        patch_slow(&sl);
-        call_monitor(in);
-        ldst(0, 2, S0, a);
-        ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
-        patch_b(done);
-        return;
-    }
-    if ((in->sub == 3 || in->sub == 7) && reg == 0) { // fild m32 / m16
-        fild_int32_fast(in, in->sub == 7);
-        return;
-    }
-    if ((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) { // fist / fistp m32 / m16
-        fist_int_fast(in, a, in->sub == 7, reg == 3);
-        return;
-    }
-    if (in->sub == 7 && reg == 5) { // fild m64
-        fild_m64_fast(in);
-        return;
-    }
-    if (in->sub == 7 && reg == 7) { // fistp m64
-        fistp_m64_fast(in, a);
-        return;
-    }
-    if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
-        store_fast_fp(in, a, in->sub == 1, reg == 3);
-        return;
-    }
-    if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) { // DC m64, D8 m32, DA int32, DE int16
-        int km = in->sub == 4 ? 0 : in->sub == 0 ? 1 : in->sub == 2 ? 2 : 3;
-        arith_mem_fast(in, reg, km);
-        return;
+    if (tr_fast_x87) { // the double-precision paths; otherwise the monitor runs every form at 80 bits
+        if ((in->sub == 1 || in->sub == 5) && reg == 0) {
+            load_fast_fp(in, in->sub == 1);
+            return;
+        }
+        if (in->sub == 3 && reg == 5) { // fld m80
+            load_m80_fast(in);
+            return;
+        }
+        if (in->sub == 3 && reg == 7) { // fstp m80
+            store_m80_fast(in, a, hi);
+            return;
+        }
+        if (in->sub == 1 && (reg == 5 || reg == 7)) { // fldcw / fnstcw
+            fcw_fast(in, a, reg == 7);
+            return;
+        }
+        if (in->sub == 5 && reg == 7) { // fnstsw m16
+            SlowList sl = {.n = 0};
+            ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
+            movimm(S5, 0xC);
+            logic_reg(1, 0, 0, S1, S1, S5);
+            add_cbz(&sl, 1, 1, S1);
+            ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+            lsr_imm(0, S0, S3, 16);
+            ubfx(0, S1, S3, 0, 3);
+            bfi(0, S0, S1, 11, 3);
+            ldst(0, 2, S0, a);
+            u32 *done = tr_cc;
+            b_rel(0);
+            patch_slow(&sl);
+            call_monitor(in);
+            ldst(0, 2, S0, a);
+            ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+            patch_b(done);
+            return;
+        }
+        if ((in->sub == 3 || in->sub == 7) && reg == 0) { // fild m32 / m16
+            fild_int32_fast(in, in->sub == 7);
+            return;
+        }
+        if ((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) { // fist / fistp m32 / m16
+            fist_int_fast(in, a, in->sub == 7, reg == 3);
+            return;
+        }
+        if (in->sub == 7 && reg == 5) { // fild m64
+            fild_m64_fast(in);
+            return;
+        }
+        if (in->sub == 7 && reg == 7) { // fistp m64
+            fistp_m64_fast(in, a);
+            return;
+        }
+        if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
+            store_fast_fp(in, a, in->sub == 1, reg == 3);
+            return;
+        }
+        if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) { // DC m64, D8 m32, DA int32, DE int16
+            int km = in->sub == 4 ? 0 : in->sub == 0 ? 1 : in->sub == 2 ? 2 : 3;
+            arith_mem_fast(in, reg, km);
+            return;
+        }
     }
     call_monitor(in);
     if (kind < STORE16)
@@ -1478,8 +1480,12 @@ void emit_x87(const Insn *in) {
             ldst(0, 8, S0, a);
             break;
         case STORE80:
-            ldst(0, 8, S0, a);
+            // A fault on either page must leave both as they were: write the first eight bytes back, then the last two,
+            // then the first eight for real.
+            ldst(1, 8, S2, a);
+            ldst(0, 8, S2, a);
             ldst(0, 2, S1, hi);
+            ldst(0, 8, S0, a);
             break;
         default:
             break;
