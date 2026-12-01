@@ -76,6 +76,8 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key);
 
 // Installs a lookup entry in the view's indirect-branch table.
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
+// Records a translation in the block index the monitor reads. frame0/frame1: GPA, or ~0 for none.
+void tr_blkidx_note(int key, uint64_t rip, uint64_t arm, uint64_t frame0, uint64_t frame1);
 
 // Invalidates every block translated from a guest frame, in all views. Returns the count. why: a KILL_ value.
 int tr_invalidate_frame(uint64_t gpa, uint32_t why);

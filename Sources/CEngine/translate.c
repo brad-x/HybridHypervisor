@@ -101,6 +101,7 @@ bool tr_fpcr_merges_scalar;
 bool tr_has_isa_dp, tr_has_isa_i8mm;
 bool tr_opt_hw_popcnt = true, tr_opt_inline_pic = true;
 bool tr_fast_x87; // x87 on cached doubles in EL0, not 80-bit: opt-in, as it rounds differently
+static bool no_blkidx; // LC_HVDBT_NO_BLKIDX=1: the monitor finds nothing, and asks the host for every block
 static bool tr_opt_poly_pic = false;
 bool tr_opt_dead_ymm_zero = true, tr_opt_sdot_gemm = true;
 bool tr_opt_sha1 = true, tr_opt_mxcsr = true;
@@ -506,6 +507,7 @@ static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINF
 // those entries identical, and a change to them invalidates through the page-table write path. Everything else belongs to one view.
 #define KEY_DOMAIN 0x40000000
 #define KEY_USER_FRAME (KEY_DOMAIN | 0x20000000)
+_Static_assert(KEY_DOMAIN == ENGINE_KEY_DOMAIN && KEY_USER_FRAME == ENGINE_KEY_USER_FRAME, "the monitor computes keys too");
 static int view_high;
 // A rip under a page directory that several address spaces share maps the same bytes in all of them, so one translation serves them all. The last page stays out,
 // as a block starting there could run into the next directory.
@@ -5936,6 +5938,8 @@ void tr_init(const TrConfig *config) {
     tr_no_isa_i8mm = (no_isa_i8mm && !strcmp(no_isa_i8mm, "1"));
     const char *fast_x87 = getenv("LC_HVDBT_FAST_X87");
     tr_fast_x87 = fast_x87 && !strcmp(fast_x87, "1");
+    const char *no_bi = getenv("LC_HVDBT_NO_BLKIDX");
+    no_blkidx = no_bi && !strcmp(no_bi, "1");
     const char *no_hw_popcnt = getenv("LC_HVDBT_NO_HW_POPCNT");
     tr_opt_hw_popcnt = !(no_hw_popcnt && !strcmp(no_hw_popcnt, "1"));
     const char *no_inline_pic = getenv("LC_HVDBT_NO_INLINE_PIC");
@@ -6029,13 +6033,12 @@ void tr_init(const TrConfig *config) {
     aot_stubs.va[AOT_STUB_REP_PAGE_STOS] = PRIV_VA + OFF_STUBS + STUB_OFF_REP_PAGE_STOS;
     stats.par_enabled = par_translate_enabled ? 1ULL : 0ULL;
     hblocks = calloc(BLOCKS_MAX + BLOCKS_MAX_PRIV, sizeof(HostBlock));
-    free(shared_hash_views);
     shared_hash_views = NULL;
     stats.invalidation_membership_enabled = cfg.invalidation_membership;
     stats.invalidation_membership_reliable = 0;
     stats.invalidation_membership_bytes = 0;
     if (cfg.invalidation_membership) {
-        shared_hash_views = calloc(BLOCKS_MAX, sizeof(*shared_hash_views));
+        shared_hash_views = (void *)(cfg.priv + OFF_HASH_MEMBERS); // the monitor sets bits too, for what it inserts
         stats.invalidation_membership_reliable = shared_hash_views != NULL;
         stats.invalidation_membership_bytes = shared_hash_views ? BLOCKS_MAX * sizeof(*shared_hash_views) : 0;
         if (!shared_hash_views)
@@ -6476,7 +6479,16 @@ static inline u32 crc32c64(u64 v) {
 }
 
 // A lookup ends at an empty slot, in the stub and in the monitor, so a table must always have some. It is only a cache of the block map: when it fills, start again.
-static u32 hash_slots_used[MAX_VIEWS];
+// In private memory with the lock: the monitor inserts too. The lock covers every change to a lookup table, except the resets, which
+// run with every vCPU parked at an x86 boundary, so never inside the monitor's insert.
+#define hash_slots_used ((u32 *)(cfg.priv + OFF_HVSHARE + HVSHARE_SLOTS_USED))
+static void hash_lock(void) {
+    u32 *w = (u32 *)(cfg.priv + OFF_HVSHARE);
+    while (__atomic_exchange_n(w, 1u, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(w, __ATOMIC_RELAXED))
+            __asm__ volatile("yield");
+}
+static void hash_unlock(void) { __atomic_store_n((u32 *)(cfg.priv + OFF_HVSHARE), 0u, __ATOMIC_RELEASE); }
 
 // Keys only: another vCPU may be reading a slot, and a key it has seen stays good with the address beside it, if only for a block that may be dead by now, which is safe to enter.
 static void hash_empty(int view) {
@@ -6518,7 +6530,41 @@ static void membership_clear_all(void) {
     }
 }
 
+void tr_blkidx_note(int key, uint64_t rip, uint64_t arm, uint64_t frame0, uint64_t frame1) {
+    u64 base = PRIV_VA + OFF_CC;
+    if (no_blkidx || arm < base || ((arm - base) & 3) || (arm - base) / 4 > UINT32_MAX)
+        return;
+    BlkIdxEntry *e = (BlkIdxEntry *)(cfg.priv + OFF_BLKIDX) + engine_blkidx_slot((u32)key, rip);
+    u32 seq = __atomic_load_n(&e->seq, __ATOMIC_RELAXED) | 1u;
+    __atomic_store_n(&e->seq, seq, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->rip = rip;
+    e->key = (u32)key;
+    e->arm_word = (u32)((arm - base) / 4);
+    e->frame0 = frame0 == ~0ULL ? 0 : (u32)(frame0 >> 12) + 1;
+    e->frame1 = frame1 == ~0ULL ? 0 : (u32)(frame1 >> 12) + 1;
+    __atomic_store_n(&e->seq, seq + 1, __ATOMIC_RELEASE);
+}
+static void blkidx_forget(u32 key, u64 rip) {
+    BlkIdxEntry *e = (BlkIdxEntry *)(cfg.priv + OFF_BLKIDX) + engine_blkidx_slot(key, rip);
+    if (e->key != key || e->rip != rip)
+        return;
+    hash_lock();
+    u32 seq = __atomic_load_n(&e->seq, __ATOMIC_RELAXED) | 1u;
+    __atomic_store_n(&e->seq, seq, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->rip = 0;
+    e->key = 0;
+    __atomic_store_n(&e->seq, seq + 1, __ATOMIC_RELEASE);
+    hash_unlock();
+}
+static void hash_insert_locked(int view, uint64_t rip, uint64_t arm);
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
+    hash_lock();
+    hash_insert_locked(view, rip, arm);
+    hash_unlock();
+}
+static void hash_insert_locked(int view, uint64_t rip, uint64_t arm) {
     if (cfg.invalidation_membership) {
         membership_track(view, rip, arm);
         __atomic_thread_fence(__ATOMIC_RELEASE); // Publish membership before an existing-key value as well as a new key.
@@ -6561,7 +6607,13 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     }
 }
 
+static void hash_remove_unlocked(int view, u64 rip);
 static void hash_remove(int view, u64 rip) {
+    hash_lock();
+    hash_remove_unlocked(view, rip);
+    hash_unlock();
+}
+static void hash_remove_unlocked(int view, u64 rip) {
     u64 *t = hash_table(view);
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
@@ -6576,7 +6628,13 @@ static void hash_remove(int view, u64 rip) {
 }
 
 // The disabled path continues to use hash_remove unchanged, with no per-probe profiling branch.
+static void hash_remove_profiled_unlocked(int view, u64 rip);
 static void hash_remove_profiled(int view, u64 rip) {
+    hash_lock();
+    hash_remove_profiled_unlocked(view, rip);
+    hash_unlock();
+}
+static void hash_remove_profiled_unlocked(int view, u64 rip) {
     u64 *t = hash_table(view);
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
     u64 probes = 0, removed = 0;
@@ -6597,7 +6655,13 @@ static void hash_remove_profiled(int view, u64 rip) {
 }
 
 // Conservative bits can outlive a hash entry or view. Never remove a different block that now has the same RIP.
+static void hash_remove_entry_unlocked(int view, u64 rip, u64 arm, bool sample);
 static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
+    hash_lock();
+    hash_remove_entry_unlocked(view, rip, arm, sample);
+    hash_unlock();
+}
+static void hash_remove_entry_unlocked(int view, u64 rip, u64 arm, bool sample) {
     u64 *t = hash_table(view);
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
     u64 probes = 0, removed = 0;
@@ -6649,10 +6713,12 @@ static void invalidate_shared_hashes(u32 idx, bool sample) {
 
 static void fex_l1_remove_rip(u64 rip);
 
+static void blkidx_forget(u32 key, u64 rip);
 static void kill_block(u32 idx) {
     HostBlock *hb = &hblocks[idx];
     if (hb->dead)
         return;
+    blkidx_forget(hb->view, hb->rip); // first: a monitor insert that saw it either finishes before this, where the kill finds it, or sees it gone
     bool sample = cfg.profile_invalidations && (++stats.invalidation_profiled_kills & 255) == 0;
     if (sample) {
         stats.invalidation_sampled_kills++;
@@ -6863,8 +6929,10 @@ static void fex_l1_clear_view(int view) {
 }
 
 void tr_view_forget(int view) {
+    hash_lock();
     hash_empty(view);
     hash_slots_used[view] = 0;
+    hash_unlock();
     fex_l1_clear_view(view);
     pic_bump_view_epoch(view);
     stats.hash_forgets++;
@@ -6948,8 +7016,10 @@ void tr_view_drop(int view) {
         }
     }
     view_head[view] = 0;
+    hash_lock();
     memset(hash_table(view), 0, HASH_BYTES);
     hash_slots_used[view] = 0;
+    hash_unlock();
     fex_l1_clear_view(view);
     pic_bump_view_epoch(view);
     ctx_ptr->tr_flushed = 1;
@@ -7016,11 +7086,12 @@ void tr_flush_parked(bool everything) {
         memset(page_head, 0, PAGE_HEADS * sizeof(u32));
         memset(view_head, 0, sizeof view_head);
         memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+        memset(cfg.priv + OFF_BLKIDX, 0, BLKIDX_ENTRIES * sizeof(BlkIdxEntry));
         memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));
         for (int v = 0; v <= view_high; v++)
             memset(hash_table(v), 0, HASH_BYTES);
         memset(cfg.priv + OFF_FEX_L1, 0, MAX_VCPUS * FEX_L1_BYTES);
-        memset(hash_slots_used, 0, sizeof hash_slots_used);
+        memset(hash_slots_used, 0, MAX_VIEWS * sizeof(u32));
         membership_clear_all();
 
         if (reset_t2_p0) {
@@ -7155,11 +7226,12 @@ void tr_flush_parked(bool everything) {
     memset(page_head, 0, PAGE_HEADS * sizeof(u32));
     memset(view_head, 0, sizeof view_head);
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    memset(cfg.priv + OFF_BLKIDX, 0, BLKIDX_ENTRIES * sizeof(BlkIdxEntry));
     flush_dead_slots(everything);
     for (int v = 0; v <= view_high; v++)
         memset(hash_table(v), 0, HASH_BYTES);
     memset(cfg.priv + OFF_FEX_L1, 0, MAX_VCPUS * FEX_L1_BYTES);
-    memset(hash_slots_used, 0, sizeof hash_slots_used);
+    memset(hash_slots_used, 0, MAX_VIEWS * sizeof(u32));
     membership_clear_all(); // Both full and private-part flushes empty ALL view hashes before any block index is reused.
     // Return the reused span to zeros (UDF). A core may prefetch past the
     // cursor before the next translation lands there, and with old code left

@@ -611,7 +611,9 @@ static u32 *const rmap_prev = (u32 *)PRIV(OFF_RMAP_PREV);
 static u32 *const rmap_frame = (u32 *)PRIV(OFF_RMAP_FRAME);
 _Static_assert(OFF_RMAP_SLOT + SHADOW_POOL_BYTES / 8 * 4 <= OFF_RMAP_PREV, "rmap slot index overflows");
 _Static_assert(OFF_RMAP_PREV + RMAP_NODES * 4 <= OFF_RMAP_FRAME, "rmap prev overflows");
-_Static_assert(OFF_RMAP_FRAME + RMAP_NODES * 4 <= PRIV_SIZE, "rmap frames run past private memory");
+_Static_assert(OFF_RMAP_FRAME + RMAP_NODES * 4 <= OFF_HASH_MEMBERS, "rmap frames run into the lookup-table members");
+_Static_assert(OFF_HASH_MEMBERS + BLOCKS_MAX * (MAX_VIEWS / 8) <= PRIV_SIZE, "lookup-table members run past private memory");
+_Static_assert(MAX_VIEWS * HASH_BYTES <= (1ULL << 30), "the lookup-table alias is one gigabyte");
 static u32 *const rmap2m_head = (u32 *)PRIV(RMAP2M_HEAD_OFF);
 static RmapNode *const rmap2m_nodes = (RmapNode *)PRIV(RMAP2M_NODES_OFF);
 static u8 *const page_info = (u8 *)PRIV(OFF_PAGEINFO);
@@ -2294,6 +2296,100 @@ static inline void stack_check(void) {
     }
 }
 
+// ---- Blocks another view has, without a host call ----
+// The key translate.c's block_key gives this rip, from the walk that found it, or ~0 where only the host can tell: 32-bit code and XNU's shared region.
+static u32 blkidx_key(const Walk *w, u64 rip) {
+    if (c->compat)
+        return ~0u;
+    if (c->cpl == 0 && (rip >> 47))
+        return ENGINE_KEY_DOMAIN | (u32)((w->read[3] >> 12) & 0x3FFFFFFF);
+    if (c->cpl != 3)
+        return c->view;
+    if (c0->shared_dir_count && rip >= SHARED_USER_BASE && rip < SHARED_USER_END - 4096)
+        return ~0u;
+    // shared_user_frame_key: read-only user code, by its frame. The fetch walk already checked present, user and executable on the way.
+    if ((rip >> 47) || (rip & 0xfffULL) >= 4096 - 16 || (w->read[w->leaf_level] & X_RW))
+        return c->view;
+    u64 gpa = w->gpa & X_ADDR;
+    if (!is_ram(gpa) || (gpa >> 12) >= (1ULL << 29))
+        return c->view;
+    return ENGINE_KEY_USER_FRAME | (u32)(gpa >> 12);
+}
+
+// A block the host recorded for this key and rip. A kill takes it out of the index before anything else, so one found here was live
+// at least until the sequence changes. Frames as HC_TRANSLATE gives them.
+static u64 blkidx_find(const Walk *w, u64 rip, u64 *f0, u64 *f1, const BlkIdxEntry **found, u32 *found_seq) {
+    u32 key = blkidx_key(w, rip);
+    if (key == ~0u)
+        return 0;
+    const BlkIdxEntry *e = (const BlkIdxEntry *)PRIV(OFF_BLKIDX) + engine_blkidx_slot(key, rip);
+    u32 seq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (!seq || (seq & 1))
+        return 0;
+    u64 got_rip = e->rip;
+    u32 got_key = e->key, word = e->arm_word, fr0 = e->frame0, fr1 = e->frame1;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != seq || got_rip != rip || got_key != key)
+        return 0;
+    u64 arm = PRIV_VA + OFF_CC + (u64)word * 4;
+    if (!in_code_cache(arm, 4) || __atomic_load_n((const u32 *)arm, __ATOMIC_ACQUIRE) == (0xD4000001u | (SVC_DEAD << 5)))
+        return 0;
+    *f0 = fr0 ? (u64)(fr0 - 1) << 12 | 1 : 0;
+    *f1 = fr1 ? (u64)(fr1 - 1) << 12 | 1 : 0;
+    *found = e;
+    *found_seq = seq;
+    return arm;
+}
+
+// tr_hash_insert, here: under the lock the host takes for its own changes, with the membership bit that lets a kill find this table.
+// Only while the index still has the block: a kill takes it out under this lock first, so the table never gets a block that died.
+static void view_insert_here(u32 view, u64 rip, u64 arm, const BlkIdxEntry *e, u32 seq) {
+    BlockEntry *b = find_block(arm);
+    if (!b || b->rip != rip || ((u64)b >= PRIV_VA + OFF_BLOCKS_T2 && (u64)b < PRIV_VA + OFF_PCMAP_T2))
+        return; // a tier-2 block has no membership bits: the host's next insert puts it in
+    u64 idx = (u64)(b - (BlockEntry *)PRIV(OFF_BLOCKS));
+    bool shared_block = (b->key & ENGINE_KEY_DOMAIN) != 0;
+    if (shared_block && idx >= BLOCKS_MAX)
+        return;
+    u32 *lock = (u32 *)PRIV(OFF_HVSHARE), *used = (u32 *)PRIV(OFF_HVSHARE + HVSHARE_SLOTS_USED);
+    while (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED))
+            __asm__ volatile("yield");
+    if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) == seq && used[view] < HASH_ENTRIES / 4 * 3) { // a full table is the host's to empty
+        if (shared_block) {
+            u64 *bits = (u64 *)PRIV(OFF_HASH_MEMBERS) + idx * (MAX_VIEWS / 64);
+            __atomic_fetch_or(&bits[view / 64], 1ULL << (view % 64), __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+        }
+        u64 val = arm | (((const u32 *)arm)[1] == 0x10000050u ? 1 : 0);
+        u64 *t = (u64 *)(HASH_ALIAS_VA + (u64)view * HASH_BYTES);
+        u32 h;
+        __asm__ volatile(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r"(h) : "r"(rip));
+        h &= HASH_ENTRIES - 1;
+        u32 tombstone = ~0u;
+        for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
+            u64 k = t[h * 2];
+            if (k == rip) {
+                t[h * 2 + 1] = val;
+                break;
+            }
+            if (k == 1 && tombstone == ~0u)
+                tombstone = h;
+            if (k == 0) {
+                if (tombstone != ~0u)
+                    h = tombstone;
+                else
+                    used[view]++;
+                t[h * 2 + 1] = val;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                t[h * 2] = rip;
+                break;
+            }
+        }
+    }
+    __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
+}
+
 static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
     stack_check();
     u32 attempts = 0;
@@ -2333,6 +2429,11 @@ again:;
             mon_unlock();
         }
     }
+    u64 tr_arm = 0, tr_f0 = 0, tr_f1 = 0;
+    const BlkIdxEntry *found = 0;
+    u32 found_seq = 0;
+    bool found_here = !single && shared < 0 && (tr_arm = blkidx_find(&w, rip, &tr_f0, &tr_f1, &found, &found_seq)) != 0;
+    if (!found_here) {
     c->req_a[0] = c->view;
     c->req_a[1] = rip;
     c->req_a[2] = site;
@@ -2357,7 +2458,11 @@ again:;
     }
     if (single)
         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
-    u64 tr_arm = c->req_r[0], tr_f0 = c->req_r[2], tr_f1 = c->req_r[3];
+    tr_arm = c->req_r[0];
+    tr_f0 = c->req_r[2];
+    tr_f1 = c->req_r[3];
+    } else
+        c->stat_blkidx_hits++;
     mon_lock();
     me->lock_site = 3;
     // A vCPU writing a code frame gets to finish first. Otherwise another calling into that frame translates and protects it again before the one-off store runs, and the
@@ -2479,6 +2584,15 @@ again:;
         }
     }
     mon_unlock();
+    if (found_here) { // what the host does after translating
+        if (kind == SVC_LOOKUP_MISS)
+            view_insert_here(c->view, rip, tr_arm, found, found_seq);
+        else if (site) {
+            if (__atomic_load_n(&found->seq, __ATOMIC_ACQUIRE) == found_seq) // a link into a block dying just now is as the host's: its entry traps
+                link_here(site, kind, tr_arm);
+            view_insert_here(c->view, rip, tr_arm, found, found_seq);
+        }
+    }
     return tr_arm;
 }
 
