@@ -5547,30 +5547,9 @@ static void emit_monitor_op(const Insn *in) {
         case OP_HLT:
             svc(SVC_HLT);
             break;
-        case OP_CPUID: {
-            u32 *to_slow1 = tr_cc;
-            cbz(1, 0, 0, 0); // cbnz w0, slow
-            Addr ac = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cpuid0_cached)};
-            ldst(1, 8, S0, ac);
-            u32 *to_slow2 = tr_cc;
-            cbz(0, 1, S0, 0); // cbz xS0, slow
-            Addr a0 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cpuid0_eax_ebx)};
-            ldst(1, 8, S0, a0);
-            mov_reg(0, 0, S0);
-            lsr_imm(1, 3, S0, 32);
-            Addr a1 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cpuid0_ecx_edx)};
-            ldst(1, 8, S0, a1);
-            mov_reg(0, 1, S0);
-            lsr_imm(1, 2, S0, 32);
-            u32 *to_done = tr_cc;
-            b_rel(0);
-            u32 *slow = tr_cc;
+        case OP_CPUID: // serialising: the way out of the monitor drops return stacks into code another vCPU killed
             svc(SVC_CPUID);
-            *to_slow1 |= ((u32)(slow - to_slow1) & 0x7ffffu) << 5;
-            *to_slow2 |= ((u32)(slow - to_slow2) & 0x7ffffu) << 5;
-            *to_done |= (u32)(tr_cc - to_done) & 0x3ffffffu;
             break;
-        }
         case OP_RDTSC: {
             // tsc_now(), in place. CNTKCTL lets EL0 read the virtual counter, and nothing else runs ARM at EL0.
             Addr a = {.base = CTX};

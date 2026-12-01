@@ -7544,6 +7544,13 @@ void mon_sync(void) {
             case SVC_CPUID: {
                 u32 leaf = (u32)c->x[0];
                 u32 subleaf = (u32)c->x[1];
+                if (leaf == 0 && c->cpuid0_cached) { // no host call, but still a way out of the monitor
+                    c->x[0] = (u32)c->cpuid0_eax_ebx;
+                    c->x[3] = c->cpuid0_eax_ebx >> 32;
+                    c->x[1] = (u32)c->cpuid0_ecx_edx;
+                    c->x[2] = c->cpuid0_ecx_edx >> 32;
+                    break;
+                }
                 c->req_a[0] = leaf;
                 c->req_a[1] = subleaf;
                 hostcall(HC_CPUID);
