@@ -88,6 +88,11 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
 #define OFF_BLOCKS2 (1660ULL << 20) // 16 MB (1660..1676 MB)
 #define OFF_PCMAP2 (1676ULL << 20) // 128 MB (1676..1804 MB < 2048 MB PRIV_SIZE)
+// The rmap's indexes, EL1 rw, so that dropping one mapping finds its node instead of walking the frame's chain:
+// node + 1 per shadow pool slot, then the previous node and frame + 1 (0: free) per node.
+#define OFF_RMAP_SLOT (1808ULL << 20) // 1808..1936 MB
+#define OFF_RMAP_PREV (1936ULL << 20) // 1936..1968 MB
+#define OFF_RMAP_FRAME (1968ULL << 20) // 1968..2000 MB
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
