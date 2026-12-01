@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
 #endif
@@ -216,11 +218,30 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
     return (uint32_t)(h ^ (h >> 32));
 }
 
+// The UUID of the binary the engine is linked into. The linker derives it from the contents, so any rebuild that changes
+// the code changes it, and a cache written by an older translator is never read: the epoch above needs no bumping by hand.
+static uint64_t aot_image_uuid_hash(void) {
+#ifdef __APPLE__
+    Dl_info info;
+    if (!dladdr((const void *)aot_image_uuid_hash, &info) || !info.dli_fbase)
+        return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == LC_UUID)
+            return aot_xxh64(((const struct uuid_command *)lc)->uuid, 16, 0);
+        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+    }
+#endif
+    return 0;
+}
+
 uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
     const uint64_t sig[] = {
         AOT_FORMAT_VERSION,
         AOT_EMITTER_EPOCH,
         build_stamp,
+        aot_image_uuid_hash(),
         (uint64_t)sizeof(EngineCtx),
         (uint64_t)sizeof(PcMap),
         (uint64_t)sizeof(AotReloc),

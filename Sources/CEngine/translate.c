@@ -6052,14 +6052,14 @@ void tr_init(const TrConfig *config) {
     t2_init(&cfg, ctx_ptr, cc_base);
     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
 
-    // Optional persistent AOT code cache (default OFF unless LC_HVDBT_AOT_CACHE=<path>).
+    // Persistent AOT code cache, when LC_HVDBT_AOT_CACHE names a file (QEMU names one unless told otherwise). 0 or empty: off.
     if (aot_cache) {
         aot_close(aot_cache, true);
         aot_cache = NULL;
         tr_aot_active = false;
     }
     const char *aot_path = getenv("LC_HVDBT_AOT_CACHE");
-    if (aot_path && aot_path[0]) {
+    if (aot_path && aot_path[0] && strcmp(aot_path, "0")) {
         const char *max_mb_s = getenv("LC_HVDBT_AOT_MAX_MB");
         const char *stamp_s = getenv("LC_HVDBT_AOT_BUILD_STAMP");
         const char *no_eager = getenv("LC_HVDBT_AOT_NO_EAGER_LINK");

@@ -8,7 +8,8 @@
 //   3. Zero-copy mmap read on startup + crash-safe atomic write (temp file + fsync + rename) on flush/exit.
 //   4. Tier-2 hot-loop blocks (including Round 2 T2TrapMeta for memop-safe YMM8..15 & stack-slot residency)
 //      are stored with AOT_PRIO_TIER2 so they survive disk caps first and promote immediately on warm boot (0 ms).
-//   5. Default OFF unless LC_HVDBT_AOT_CACHE=<path> is configured (100% backward compatible, zero overhead).
+//   5. The engine leaves it off unless LC_HVDBT_AOT_CACHE=<path>. QEMU sets ~/Library/Caches/hvdbt/translations.aot when it is
+//      unset; 0 or empty turns it off.
 #pragma once
 
 #include <stdbool.h>
