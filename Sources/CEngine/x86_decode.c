@@ -712,6 +712,12 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 in->op = OP_LTR;
                 in->sub = s == 0 ? 3 : s == 1 ? 1 : s == 2 ? 2 : 0;
                 w = in->rm_reg && (s < 2) ? sz : 2;
+            } else if (s == 4 || s == 5) {
+                in->op = OP_VERW;
+                in->sub = s - 4;
+                in->reads = F_ARITH; // it may still stop, and the fallback then sees every flag
+                in->writes = F_Z;
+                w = 2;
             } else
                 set_bad(in, "verr, verw");
         } else if (opc == 0x01) {

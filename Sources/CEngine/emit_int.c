@@ -1243,16 +1243,31 @@ static void emit_bitscan(const Insn *in, int live) {
             mov_reg(0, R_PF, S1);
         return;
     }
-    if (tr_hybrid) { // CR0.TS may be set, and a kernel's own popcnt must not take #NM
-        emit_stop(in->rip, "popcnt: the emitter needs NEON, unavailable under CR0.TS");
-        return;
-    }
     // popcnt: ZF for a zero source, every other arithmetic flag clear.
-    // fmov d24, x17; cnt v24.8b, v24.8b; addv b24, v24.8b; fmov w22, s24
-    E(0x9E670000u | S1 << 5 | V_S0);
-    E(0x0E205800u | V_S0 << 5 | V_S0);
-    E(0x0E31B800u | V_S0 << 5 | V_S0);
-    E(0x1E260000u | V_S0 << 5 | S2);
+    if (tr_hybrid) { // CR0.TS may be set, and a kernel's own popcnt must not take #NM: count in general registers
+        static const u64 m[3] = {0x5555555555555555ull, 0x3333333333333333ull, 0x0F0F0F0F0F0F0F0Full};
+        u32 enc[3];
+        for (int i = 0; i < 3; i++)
+            logimm(m[i], 1, &enc[i]);
+        lsr_imm(1, S2, S1, 1);
+        E(0x92000000u | enc[0] | S2 << 5 | S2); // and S2, S2, #0x55..
+        add_reg(1, 1, 0, S2, S1, S2, 0); // pairs
+        lsr_imm(1, S3, S2, 2);
+        E(0x92000000u | enc[1] | S3 << 5 | S3);
+        E(0x92000000u | enc[1] | S2 << 5 | S2);
+        add_reg(1, 0, 0, S2, S2, S3, 0); // nibbles
+        add_reg_sh(1, 0, 0, S2, S2, S2, 1, 4);
+        E(0x92000000u | enc[2] | S2 << 5 | S2); // bytes
+        movimm(S3, 0x0101010101010101ull);
+        mul(1, S2, S2, S3);
+        lsr_imm(1, S2, S2, 56);
+    } else {
+        // fmov d24, x17; cnt v24.8b, v24.8b; addv b24, v24.8b; fmov w22, s24
+        E(0x9E670000u | S1 << 5 | V_S0);
+        E(0x0E205800u | V_S0 << 5 | V_S0);
+        E(0x0E31B800u | V_S0 << 5 | V_S0);
+        E(0x1E260000u | V_S0 << 5 | S2);
+    }
     gpr_write(in->reg, sz, false, S2);
     if (live) {
         logic_reg(1, 3, 0, XZR, S1, S1); // N from the source's sign bit is wrong for popcnt: clear N below
@@ -1970,6 +1985,15 @@ void emit_int(const Insn *in, int live) {
             break;
         case OP_PREFETCH:
             break; // prefetch never faults
+        case OP_VERW:
+            if (live & F_Z) { // the access check itself needs the descriptor tables
+                emit_stop(in->rip, "verr, verw");
+                break;
+            }
+            // Unread ZF, as in Linux's CLEAR_CPU_BUFFERS: only the selector load is visible. shortcut: no #GP for a null selector at CPL 3
+            if (!in->rm_reg)
+                ldst(1, 2, XZR, addr_prepare(in, 2));
+            break;
         case OP_CLFLUSH: {
             Addr a = addr_prepare(in, 1);
             ldst(1, 1, XZR, a); // probes the page as x86 does. shortcut: no cache maintenance, fine while all RAM is coherent

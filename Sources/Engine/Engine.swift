@@ -186,7 +186,8 @@ public final class Engine {
         config.invalidation_membership = true
         config.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1"
         if environment["VIM_HYBRID_HELPER_CENSUS"] == "1" { config.profile_shift_helpers = true }
-        config.inline_shr8 = environment["LC_HVDBT_INLINE_SHR8"] == "1"
+        // On unless turned off: Tests/test-shr8-immediate.py proves it the helper's equal, and Linux's shell spends most of its time in it.
+        config.inline_shr8 = environment["LC_HVDBT_INLINE_SHR8"] != "0"
         config.retain_shared_dead = environment["LC_HVDBT_RETAIN_SHARED_DEAD"] == "1"
         config.profile_compile_inputs = environment["LC_HVDBT_PROFILE_COMPILE_INPUTS"] == "1"
         config.page_rep = environment["LC_HVDBT_PAGE_REP"] == "1"

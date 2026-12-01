@@ -215,11 +215,22 @@ static void test_fallback_state(void) {
                      :
                      : "r13", "r14", "rcx", "rax", "rdx");
     rax = 1;
-    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n .byte 0xF3, 0x48, 0x0F, 0xB8, 0xC1\n"
+    __asm__ volatile("mov $5, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x01, 0xD0\n"
                      : "=a"(rax)
                      :
-                     : "r13", "r14"); // popcnt rax, rcx
+                     : "r13", "r14", "rdx"); // xgetbv
     CHECK(rax == 7);
+    // popcnt stays in the engine, counting in general registers: a kernel may run it under CR0.TS.
+    static const u64 pop_in[] = {0, 1, ~0ull, 0x8000000000000001ull, 0x123456789ABCDEF0ull};
+    static const u64 pop_out[] = {0, 1, 64, 2, 32};
+    for (int i = 0; i < 5; i++) {
+        u8 zf;
+        __asm__ volatile("popcnt %2, %0\n setz %1\n" : "=&r"(rax), "=r"(zf) : "r"(pop_in[i]) : "cc");
+        CHECK(rax == pop_out[i] && zf == (pop_in[i] == 0));
+    }
+    u32 pop32;
+    __asm__ volatile("popcnt %1, %0\n" : "=r"(pop32) : "r"((u32)~0u) : "cc");
+    CHECK(pop32 == 32);
     // lretq, played by the host: it takes the target from r11 and CS from r10.
     rax = 0;
     __asm__ volatile("mov $3, %%r13\n mov $0, %%r14\n"
@@ -250,10 +261,10 @@ static void test_host_changes_cr3(u64 root) {
     *pte_of(root, TEST_VA + 0x10000) = a | PRESENT_RW;
     *pte_of(root2, TEST_VA + 0x10000) = b | PRESENT_RW;
     CHECK(*(volatile u64 *)(TEST_VA + 0x10000) == 0xAAAA);
-    __asm__ volatile("mov %0, %%r12\n mov $4, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x00, 0xE0\n"
+    __asm__ volatile("mov %0, %%r12\n mov $4, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x00, 0xE0\n jnz 1f\n 1:\n"
                      :
                      : "r"(root2)
-                     : "r12", "r13", "r14"); // verr ax
+                     : "r12", "r13", "r14", "cc"); // verr ax, its ZF read so that it stops
     CHECK(read_cr3() == root2);
     CHECK(*(volatile u64 *)(TEST_VA + 0x10000) == 0xBBBB);
     write_cr3(root);

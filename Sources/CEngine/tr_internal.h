@@ -129,6 +129,7 @@ enum {
     OP_RDFSGS_UNUSED,
     OP_PUSHA, // sub 0 pushad, 1 popad
     OP_SYSENTER,
+    OP_VERW, // sub 0 verr, 1 verw
     OP_SYSEXIT,
     OP_FAR, // sub 0 retf, 1 call, 2 jmp. has_imm: direct, imm the offset, disp the selector
 };
