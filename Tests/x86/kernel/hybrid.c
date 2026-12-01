@@ -475,6 +475,34 @@ static void test_cr4(void) {
     CHECK(back == (cr4 | 0x40 | 0x100));
 }
 
+// Linux turns on FSGSBASE on any CPU that has it and uses rdrand at boot: both stay in the engine.
+static void test_fsgsbase_rdrand(void) {
+    u64 cr4, fs0, gs0, v;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | (1ull << 16)));
+    __asm__ volatile("rdfsbase %0\n rdgsbase %1" : "=r"(fs0), "=r"(gs0));
+    __asm__ volatile("wrfsbase %1\n rdfsbase %0" : "=r"(v) : "r"(0xFFFF800012345678ull));
+    CHECK(v == 0xFFFF800012345678ull);
+    __asm__ volatile("wrgsbase %k1\n rdgsbase %0" : "=r"(v) : "r"(0x55555555DEADBEEFull)); // the 32-bit form zero-extends
+    CHECK(v == 0xDEADBEEF);
+    v = ~0ull;
+    __asm__ volatile("rdfsbase %k0" : "+r"(v));
+    CHECK(v == 0x12345678);
+    __asm__ volatile("wrfsbase %0\n wrgsbase %1" : : "r"(fs0), "r"(gs0));
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
+
+    u64 a, b;
+    u8 ca, cb, zf;
+    __asm__ volatile("cmp %%rax, %%rax\n rdrand %0\n setc %1\n setz %4\n rdseed %2\n setc %3"
+                     : "=r"(a), "=r"(ca), "=r"(b), "=r"(cb), "=r"(zf)
+                     :
+                     : "rax", "cc");
+    CHECK(ca && cb && !zf && a != b);
+    v = 0x1111222233334444ull;
+    __asm__ volatile("rdrand %w0" : "+r"(v) : : "cc"); // the 16-bit form keeps the rest
+    CHECK((v >> 16) == 0x111122223333ull);
+}
+
 #ifndef CHURN_ROUNDS
 #define CHURN_ROUNDS 2
 #endif
@@ -2186,6 +2214,7 @@ void kmain(void) {
     test_tsc();
     test_busy();
     test_cr4();
+    test_fsgsbase_rdrand();
     test_vmport();
     test_port_forms();
     test_store_into_table(root);

@@ -2733,6 +2733,38 @@ void emit_int(const Insn *in, int live) {
             if (!in->rm_reg)
                 ldst(1, 2, XZR, addr_prepare(in, 2));
             break;
+        case OP_RDRAND: // the monitor hands out the host's random numbers, sets CF and clears the other flags
+            svc(SVC_RDRAND);
+            gpr_write(in->rm, in->sz, false, S0);
+            break;
+        case OP_XSETBV: // the monitor checks CR4, CPL, ECX and the value
+            mov_reg(0, S0, 1);
+            mov_reg(0, S1, 0);
+            bfi(1, S1, 2, 32, 32);
+            svc(SVC_XSETBV);
+            break;
+        case OP_FSGSBASE: {
+            // CR4.FSGSBASE is read at run time, so one block serves before and after the kernel sets it. SVC_UD hands the #UD to TCG
+            int base = in->sub & 1 ? R_GS : R_FS;
+            if (tr_compat) {
+                emit_ud();
+                break;
+            }
+            ldst(1, 8, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr4)});
+            tbz(1, S0, 16, 2);
+            emit_ud();
+            if (in->sub < 2) {
+                gpr_write(in->rm, in->sz, false, base);
+            } else if (in->sz == 8) {
+                sbfx(1, S0, in->rm, 0, 48);
+                logic_reg(1, 2, 0, S0, S0, in->rm);
+                cbz(0, 1, S0, 2);
+                svc(SVC_GP0); // not canonical
+                mov_reg(1, base, in->rm);
+            } else
+                mov_reg(0, base, in->rm);
+            break;
+        }
         case OP_CLFLUSH: {
             Addr a = addr_prepare(in, 1);
             ldst(1, 1, XZR, a); // probes the page as x86 does. shortcut: no cache maintenance, fine while all RAM is coherent

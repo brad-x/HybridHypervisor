@@ -132,6 +132,9 @@ enum {
     OP_PUSHA, // sub 0 pushad, 1 popad
     OP_SYSENTER,
     OP_VERW, // sub 0 verr, 1 verw
+    OP_RDRAND, // sub 0 rdrand, 1 rdseed
+    OP_XSETBV,
+    OP_FSGSBASE, // sub 0 rdfsbase, 1 rdgsbase, 2 wrfsbase, 3 wrgsbase
     OP_SYSEXIT,
     OP_FAR, // sub 0 retf, 1 call, 2 jmp. has_imm: direct, imm the offset, disp the selector
 };

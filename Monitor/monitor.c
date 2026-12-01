@@ -5976,8 +5976,8 @@ static void do_popf(void) {
 }
 
 // Unsupported CR4 bits stop rather than half work. MCE, PCE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc and the
-// xsave family stop anyway, where CR4 is checked by whoever runs them.
-#define CR4_OK ((1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+// xsave family stop anyway, where CR4 is checked by whoever runs them. FSGSBASE is checked by the translated rdfsbase family.
+#define CR4_OK ((1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18) | (1ULL << 16))
 
 static void do_mov_cr_write(void) {
     u64 cr = c->x[R_S0], v = c->x[R_S1];
@@ -7855,6 +7855,37 @@ void mon_sync(void) {
                     c->spsr |= (1ULL << 30);
                 else
                     c->spsr &= ~(1ULL << 30);
+                break;
+            }
+            case SVC_RDRAND: // rdrand and rdseed alike: the host's random source, a buffer at a time
+                if (!c->rand_left) {
+                    hostcall(HC_RANDOM);
+                    c->rand_left = sizeof c->rand_buf / sizeof c->rand_buf[0];
+                }
+                c->rand_left--;
+                c->x[R_S0] = c->rand_buf[c->rand_left];
+                c->rand_buf[c->rand_left] = 0;
+                rflags_set((rflags_get() & ~RF_ARITH) | RF_CF);
+                break;
+            case SVC_XSETBV: {
+                u64 v = c->x[R_S1];
+                if (!(c->cr4 & (1ULL << 18))) {
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
+                    x86_ud();
+                    break;
+                }
+                if (!c->xcr0_supported) {
+                    c->req_a[0] = 0xD;
+                    c->req_a[1] = 0;
+                    hostcall(HC_CPUID);
+                    c->xcr0_supported = ((u64)(u32)c->req_r[3] << 32) | (u32)c->req_r[0] | 1;
+                }
+                if (c->cpl || (u32)c->x[R_S0] || !(v & 1) || (v & ~c->xcr0_supported) || ((v & 4) && !(v & 2))) {
+                    x86_gp0();
+                    break;
+                }
+                c->xcr0 = v;
                 break;
             }
             case SVC_LSL: {

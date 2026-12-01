@@ -758,7 +758,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             } else if (m == 0xF9) {
                 p++;
                 in->op = OP_RDTSCP;
-            } else if (m == 0xD0 || m == 0xD1) {
+            } else if (m == 0xD1) { // ahead of the extension decoder, whose xsetbv checks nothing
+                p++;
+                in->op = OP_XSETBV;
+            } else if (m == 0xD0) {
                 if (take_ext(rip, in, b, avail))
                     return;
                 set_bad(in, "xgetbv");
@@ -942,6 +945,11 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 MODRM();
                 in->op = OP_CLFLUSH;
                 in->memop = false;
+            } else if ((m >> 6) == 3 && mand == 0xF3 && s <= 3) {
+                MODRM();
+                in->op = OP_FSGSBASE;
+                in->sub = s;
+                w = sz == 8 ? 8 : 4;
             } else
                 set_bad(in, "0F AE with a mandatory prefix");
         } else if (opc == 0xAF) {
@@ -992,6 +1000,11 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             if ((in->reg & 7) == 1 && !in->rm_reg) {
                 in->op = OP_CMPXCHG8B;
                 in->writes = F_Z;
+            } else if ((in->reg & 7) >= 6 && in->rm_reg && mand != 0xF3 && mand != 0xF2) {
+                in->op = OP_RDRAND;
+                in->sub = (in->reg & 7) == 7;
+                in->reads = F_ARITH; // the monitor sets every arithmetic flag from the materialized ones
+                in->writes = F_ARITH;
             } else
                 set_bad(in, "0F C7 group entry");
         } else if (opc >= 0xC8 && opc <= 0xCF) {

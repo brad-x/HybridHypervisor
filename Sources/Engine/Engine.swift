@@ -1073,6 +1073,8 @@ public final class Engine {
             machine?.apicEOI(vector: UInt8(truncatingIfNeeded: c.pointee.req_a.0))
         case Int(HC_APIC_ICR):
             machine?.apicICR(c.pointee.req_a.0)
+        case Int(HC_RANDOM):
+            withUnsafeMutableBytes(of: &c.pointee.rand_buf) { arc4random_buf($0.baseAddress, $0.count) }
         case Int(HC_APIC_TPR):
             machine?.apicTPR(UInt8(truncatingIfNeeded: c.pointee.req_a.0))
         case Int(HC_VMPORT):
