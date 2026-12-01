@@ -186,9 +186,8 @@ static void test_fallback_state(void) {
         back[2] __attribute__((aligned(16)));
     __asm__ volatile("movaps %[xi], %%xmm15\n"
                      "stc\n"
-                     "mov $1, %%r13\n mov $5, %%r14\n"
-                     ".byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" // phminposuw xmm0, xmm1: the decoder has no SSE4 and #UD is
-                                                            // not its call to make
+                     "mov $1, %%r13\n mov $2, %%r14\n"
+                     "ud2\n" // #UD is not the engine's call to make: TCG's
                      "pushfq\n popq %[fl]\n"
                      "movaps %%xmm15, %[xo]\n"
                      : "=b"(rbx), [fl] "=r"(flags), [xo] "=m"(back), "+r"(r15)
@@ -203,7 +202,7 @@ static void test_fallback_state(void) {
     __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n" : : : "r13", "r14"); // fninit
     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n hlt\n" : : : "r13", "r14");
     u64 rax = 0;
-    __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n mov %%cr8, %%rax\n" : "=a"(rax) : : "r13", "r14");
+    __asm__ volatile("mov $5, %%r13\n mov $2, %%r14\n ud2\n" : "=a"(rax) : : "r13", "r14"); // cr8 reads stay in the VM
     CHECK(rax == 7);
     __asm__ volatile("mov $5, %%r13\n mov $2, %%r14\n mov $0x1B, %%ecx\n rdmsr\n"
                      : "=a"(rax)
@@ -1461,7 +1460,7 @@ static void test_forget_all(u64 root) {
     MAILBOX[1] = code + 1; // the function's mov $value, %eax
     MAILBOX[2] = 6;
     u64 rbx = 0;
-    __asm__ volatile("mov $30, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
+    __asm__ volatile("mov $30, %%r13\n mov $2, %%r14\n ud2\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
     CHECK(f() == 6);
 }
 
@@ -1577,7 +1576,7 @@ static u8 second_stack[16384] __attribute__((aligned(16)));
 void second_vcpu(void) {
     for (int i = 0; i < 2000; i++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+        __asm__ volatile("mov $1, %%r13\n mov $2, %%r14\n ud2\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1618,7 +1617,7 @@ static void test_second_vcpu(u64 root) {
     second_joined = 1;
     for (u64 turns = 0; !second_done; turns++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+        __asm__ volatile("mov $1, %%r13\n mov $2, %%r14\n ud2\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1838,12 +1837,12 @@ static void test_mmx(void) {
     u64 value = 0x1122334455667788ULL, out = 0, after = 0;
     // Action 9 checks and swaps what TCG would see: mm3 holds value, MMX has entered; it hands back ~value.
     __asm__ volatile(
-        "movq %1, %%mm3\n mov $9, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n movq %%mm3, %0\n"
+        "movq %1, %%mm3\n mov $9, %%r13\n mov $2, %%r14\n ud2\n movq %%mm3, %0\n"
         : "=r"(out)
         : "r"(value)
         : "r13", "r14", "xmm0", "memory");
     CHECK(out == ~value);
-    __asm__ volatile("emms\n mov $10, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+    __asm__ volatile("emms\n mov $10, %%r13\n mov $2, %%r14\n ud2\n"
                      :
                      :
                      : "r13", "r14", "xmm0", "memory");
@@ -2174,8 +2173,8 @@ static void test_x87_memory(u64 root) {
 }
 
 void kmain(void) {
+    tables(); // first: a selector load checks its descriptor, in 64-bit mode too
     __asm__ volatile("mov $0x10, %%ax\n mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%ss\n" : : : "ax");
-    tables();
     u64 root = read_cr3();
     test_ram_map(root);
     test_fallback_state();
