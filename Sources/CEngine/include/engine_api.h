@@ -4,6 +4,7 @@
 #pragma once
 #include "latency.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -32,6 +33,13 @@ typedef struct {
     void (*apic_eoi)(void *opaque, uint8_t vector);
     // An IPI the local APIC cannot finish alone: other CPUs, INIT, SIPI. Raw ICR value, high word in bits 63:32.
     void (*apic_icr)(void *opaque, uint64_t icr);
+    // Hybrid: CR8/TPR update forwarded directly to QEMU's APIC without a TCG fallback.
+    void (*apic_tpr)(void *opaque, uint8_t tpr);
+    // Hybrid: VMware backdoor (0x5658) fast-path syncing [RAX,RCX,RDX,RBX,RBP,RSI,RDI] directly with QEMU vmport.
+    // Returns false if no vmport device is present so the monitor can fall back to TCG IOPB/#GP checks.
+    bool (*vmport)(void *opaque, uint64_t regs[7], uint16_t port, unsigned size, bool is_write);
+    // Hybrid: wake off-engine (TCG HLT) targets whose fast-IPI IRR bits were posted locklessly by EL1.
+    void (*apic_fast_ipi_wake)(void *opaque, uint32_t tcg_wake_mask);
 } EngineMachineOps;
 
 typedef struct {
@@ -83,7 +91,10 @@ typedef struct {
     // Hybrid: the APIC is QEMU's, but the monitor answers for ICR, so that an IPI takes one exit. hybrid_apic_page: 0 if the APIC is off.
     uint64_t hybrid_apic_page;
     uint32_t hybrid_icr_lo, hybrid_icr_hi;
+    uint32_t hybrid_tpr;
     uint32_t irq_shadow; // the returned RIP is still protected by STI or MOV SS
+    uint64_t xcr0;
+    uint64_t ymm_hi[16][2];
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);
@@ -117,6 +128,7 @@ void engine_request_exit(EngineHandle *engine);
 
 // Any thread.
 void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns ENGINE_RUN_BOUNDARY at the next x86 boundary
+void engine_request_boundary_local(EngineHandle *engine); // same-thread hostcall: set stop_requested without self-canceling hv_vcpu_run
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
@@ -124,6 +136,23 @@ void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // Hybrid: an interrupt may be waiting. The monitor asks acknowledge_interrupt once IF allows.
 void engine_set_irq_line(EngineHandle *engine, bool level);
+// Hybrid: shared pointers to ctx->apic_tpr and ctx->apic_irr_prio for zero-exit CR8/TPR sync.
+void engine_apic_shared_ptrs(EngineHandle *engine, uint32_t **tpr_out, uint32_t **irr_prio_out);
+// Hybrid: shared pointers to ctx->apic_isr[8], ctx->apic_tmr[8], ctx->hybrid_apic_vapic, and ctx->hybrid_eoi_pending
+// for EL1 deferred edge-EOI synced on host/QEMU APIC access.
+void engine_apic_eoi_ptrs(EngineHandle *engine, uint32_t **isr_out, uint32_t **tmr_out,
+                          uint32_t **vapic_out, uint32_t **eoi_pending_out);
+// Hybrid: shared pointers for lockless Fixed edge-triggered Fast-IPI delivery and TCG handoff drain.
+void engine_apic_fast_ipi_ptrs(EngineHandle *engine,
+                               uint32_t **host_irr_out, uint32_t **irr_out,
+                               uint32_t **fast_irr_prio_out, uint32_t **in_engine_out,
+                               uint32_t **apic_active_out, uint32_t **apic_id_out,
+                               uint32_t **apic_ldr_out, uint32_t **apic_dfr_out);
+// Hybrid: publish constant/rarely-changing platform MSR values for EL1 RDMSR fast path.
+void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint64_t core_thread_count);
+// Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
+void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
+                           int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
 
 // While stopped. The guest's TSC in QEMU's terms: ns is the host's uptime clock plus ns_offset, TSC = ns + ns * num / den + tsc_offset.
 void engine_set_tsc(EngineHandle *engine, uint64_t ns_offset, uint64_t tsc_offset, uint64_t num, uint64_t den);
@@ -145,12 +174,34 @@ uint64_t engine_progress(EngineHandle *engine);
 // Any thread, for a stall report: whether the vCPU is in hv_vcpu_run, the last host call, the monitor's interrupt state and its last-saved registers.
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
 
+// Static lookahead probe at a TCG fallback site (thread-safe, zero translator state mutation).
+typedef struct {
+    bool current_decoded;          // true if instruction at rip had a valid x86 length (1..15)
+    bool current_supported;        // true if CEngine natively translates instruction at rip
+    bool current_is_priv_or_io;    // true if instruction at rip is hlt/priv/system/IO (always single-step)
+    uint8_t current_len;           // byte length of instruction at rip (0 if undecodable/truncated)
+    uint8_t lookahead_scanned;     // number of subsequent instructions decoded (0..max_lookahead)
+    uint8_t lookahead_unsupported; // number of subsequent instructions not natively translatable by CEngine
+    bool stopped_at_branch;        // stopped early on branch/call/ret/syscall/sysenter/int/iret/boundary
+    bool truncated;                // ran out of readable bytes before scanning max_lookahead or branch
+} EngineFallbackProbe;
+
+void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t code_len,
+                                     int cpl, bool compat, int max_lookahead,
+                                     EngineFallbackProbe *out);
+
+// True if the instruction at rip is a privilege or CR3 boundary
+// (syscall, sysenter, sysret, sysexit, int, int3, iret, or mov cr3, reg).
+bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code_len,
+                                   int cpl, bool compat);
+
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
 void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
+bool engine_ctx_has_fast_ipi(void *ctx);
 void engine_spin_hint(void);
-bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);
+bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint64_t gpa, uint64_t bytes);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

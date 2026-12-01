@@ -28,14 +28,30 @@
 
 #define OFF_MON_TEXT 0ULL // EL1 rx: vectors, monitor text and rodata
 #define OFF_MON_DATA (2ULL << 20) // EL1 rw: monitor data, stack
-#define OFF_STUBS (4ULL << 20) // EL0 execute-only: lookup and helper stubs, within bl reach of the code cache
-#define OFF_CC (6ULL << 20) // EL0 execute-only, EL1 rw: translated code
-#define CC_SIZE (118ULL << 20)
-#define OFF_CTX (124ULL << 20) // EL0 rw: one EngineCtx per vCPU, CTX_SLOT apart. x18 holds this vCPU's
-#define MAX_VCPUS 8
+#define OFF_STUBS (4ULL << 20) // EL0 execute-only: lookup and helper stubs, within bl reach of lower code cache
+#define OFF_CC (6ULL << 20) // EL0 execute-only, EL1 rw: translated code (part 0, shared)
+#define CC_SIZE (248ULL << 20)
+#define OFF_STUBS_HI (OFF_CC + CC_SIZE) // 254 MB: EL0 execute-only stub copy within ±128 MB of upper half of OFF_CC
+#define OFF_CTX (784ULL << 20) // EL0 rw: one EngineCtx per vCPU, CTX_SLOT apart. x18 holds this vCPU's
+#define MAX_VCPUS 16
 #define CTX_SLOT (64ULL << 10)
-#define OFF_MON_CPU (OFF_MON_DATA + (3ULL << 19)) // EL1 rw: per vCPU, CTX_SLOT apart too, the monitor's own state and stack
-#define OFF_CTX_END (126ULL << 20)
+#define OFF_MON_CPU (OFF_MON_DATA + (1ULL << 20)) // EL1 rw: per vCPU, CTX_SLOT apart too, the monitor's own state and stack
+#define OFF_PIC_TABLE (OFF_CTX + (1ULL << 20)) // 785 MB: EL0/EL1 rw, 2 MiB shared polymorphic inline PIC table
+#define PIC_TABLE_BYTES (2ULL << 20)
+#define PIC_ENTRY_BYTES 16ULL // { uint64_t rip; uint64_t epoch; } (epoch==0 is permanent miss sentinel)
+#define PIC_TABLE_ENTRIES (PIC_TABLE_BYTES / PIC_ENTRY_BYTES) // 131,072 16-byte entries
+// Page 0 of OFF_PIC_TABLE (slots 0..255 = 4 KiB) stores PicEpochTable { seq, view_epoch[MAX_VIEWS] }.
+// Allocatable PIC slots start at PIC_FIRST_SLOT (256 = page 1).
+#define PIC_FIRST_SLOT 256U
+#define PIC_P0_SLOTS_PER_RING 28672U // Slot 0: [256..28671], Slots 1..3: 28,672 each (114,688 total Part 0)
+#define PIC_P1_BASE 114688U          // 16,384 slots [114688..131071] for Part 1 private cache
+#define PIC_SLOT_NONE 0xFFFFFFFFU
+#define OFF_CTX_END (OFF_CTX + (3ULL << 20))
+#define OFF_FEX_L1 (OFF_CTX + (4ULL << 20)) // 788 MB: EL0 rw, per vCPU 64 KB direct-mapped L1 lookup table (x18 + 4 MiB invariant)
+#define FEX_L1_ENTRIES 4096ULL
+#define FEX_L1_BYTES (FEX_L1_ENTRIES * 16ULL)
+#define FEX_L1_MASK ((FEX_L1_ENTRIES - 1ULL) << 4)
+#define OFF_FEX_L1_END (OFF_FEX_L1 + (2ULL << 20))
 #define OFF_HASH (1024ULL << 20) // EL0 ro, per view: indirect-branch table
 #define HASH_ENTRIES (1ULL << 16)
 #define HASH_BYTES (HASH_ENTRIES * 16)
@@ -55,22 +71,100 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
     return SHARED_COMPAT_TAG | ((rip >> 21) << 35) | table;
 }
 #define MAX_VIEWS 256 // two or three per x86 address space, and one that goes takes its blocks with it: a desktop has a hundred processes
-#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack
-#define OFF_BLOCKS (196ULL << 20) // EL1 ro: block table, pc maps
-#define BLOCKS_MAX (1ULL << 19) // the table has 16 MB
-#define OFF_PCMAP (212ULL << 20)
-#define PCMAP_BYTES (44ULL << 20)
+#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1280..1408 MB)
+#define OFF_BLOCKS (792ULL << 20) // EL1 ro: block table (32 MB for shared part 0), then pc maps at 824 MB
+#define BLOCKS_MAX (1ULL << 20) // 1,048,576 shared blocks = 32 MB (matches 248 MB p0)
+#define BLOCKS_MAX_PRIV (1ULL << 19) // 524,288 private blocks = 16 MB
+#define OFF_PCMAP (824ULL << 20)
+#define PCMAP_BYTES (128ULL << 20) // 33,554,432 PcMap entries per partition
 #define OFF_PT (256ULL << 20) // EL1 rw: static hole tables, then the shadow pool
 #define PT_STATIC_BYTES (1ULL << 20)
 #define SHADOW_POOL_BYTES (255ULL << 20) // after the static tables, up to OFF_SHADOW_META
 #define OFF_SHADOW_META (512ULL << 20) // EL1 rw: shadow page descriptors, hash, rmap
-#define OFF_PAGEINFO (768ULL << 20) // EL1 rw, one byte per guest page frame (4 GB of RAM per MB)
-// The code cache's second part, for blocks of one view: as far as this is from the first, so with stubs of its own in reach, and tables of its own.
-#define OFF_STUBS2 (816ULL << 20)
-#define OFF_CC2 (818ULL << 20)
-#define OFF_BLOCKS2 (936ULL << 20)
-#define OFF_PCMAP2 (952ULL << 20)
+#define OFF_PAGEINFO (768ULL << 20) // EL1 rw, one byte per guest page frame (16 MB = 64 GB RAM, covers all < PRIV_IPA)
+// The code cache's second part, for blocks of one view: stubs at both ends so ±128 MB B/BL reaches every word, plus its own block/pcmap tables.
+#define OFF_STUBS2 (1408ULL << 20)
+#define OFF_CC2 (1410ULL << 20)
+#define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
+#define OFF_BLOCKS2 (1660ULL << 20) // 16 MB (1660..1676 MB)
+#define OFF_PCMAP2 (1676ULL << 20) // 128 MB (1676..1804 MB < 2048 MB PRIV_SIZE)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
+
+// Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
+//   Slot 0: [0..61 MiB), Slot 1: [61..122 MiB), CC_T2: [122..126 MiB), Slot 2: [126..187 MiB), Slot 3: [187..248 MiB).
+//   Every slot word is within ±126 MiB of CC_T2 and ±126 MiB of OFF_STUBS / OFF_STUBS_HI.
+#define P0_SLOTS 4U
+#define P0_SLOT_BYTES (61ULL << 20)
+#define P0_SLOT_WORDS ((uint32_t)(P0_SLOT_BYTES / 4ULL))
+#define P0_BLOCKS_PER_SLOT ((uint32_t)(BLOCKS_MAX / P0_SLOTS))
+#define P0_PCMAP_PER_SLOT ((uint32_t)((PCMAP_BYTES / sizeof(uint32_t)) / P0_SLOTS))
+#define CC_T2_OFF (122ULL << 20)
+#define CC_T2_SIZE (4ULL << 20)
+#define CC_T2_WORDS ((uint32_t)(CC_T2_SIZE / 4ULL))
+#define CC_T2_WORD0 ((uint32_t)(CC_T2_OFF / 4ULL))
+#define CC_T2_WORD1 ((uint32_t)(CC_PART2_WORD + CC_T2_WORD0))
+#define OFF_BLOCKS_T2 (952ULL << 20) // 512 KiB in unused 952..1024 MiB (EL1 rw): 8192 BlockEntries per partition
+#define T2_BLOCKS_MAX 8192U
+#define OFF_META_T2 (953ULL << 20) // 1 MiB in unused 953..954 MiB (EL1 rw): 8192 T2TrapMeta (64B) per partition
+#define OFF_PCMAP_T2 (954ULL << 20) // 8 MiB in unused 952..1024 MiB (EL1 rw): 1M PcMaps per partition
+#define T2_PCMAP_ENTRIES (1U << 20)
+#define OFF_SMC_MAX (968ULL << 20)  // 16 MiB EL1 rw: per-frame max translated end offset in 16B chunks (0..255)
+#define OFF_SMC_HITS (984ULL << 20) // 16 MiB EL1 rw: per-frame saturating cross-page SMC counter (0..255)
+#define T2_SAMPLE_RING 64U
+#define T2_MAX_STK_SLOTS 2U
+#define T2_MAX_YMM_SLOTS 8U
+#define T2_MAX_BORROW_XMM 2U
+#define T2_META_FLAG_ACTIVE 1U
+
+// Per-Tier-2-block trap reconstruction metadata (EL1 rw at OFF_META_T2).
+// When EL0 traps inside [body_start_word, body_end_word), Monitor/monitor.c uses this table to flush
+// live resident ymm8..15 highs (up to 8 slots across {q24,q25,q29,q31,q26,q30} + borrowed unused XMMs),
+// restore any borrowed unused guest XMM registers from EngineCtx.t2_saved_xmm, and write back dirty
+// promoted stack slots (x29/S5, x24/S4) to guest RAM before exception/IRQ delivery, SMC redirect, or stop.
+typedef struct {
+    uint32_t body_start_word;                 // relative to block arm_off
+    uint32_t body_end_word;                   // relative to block arm_off (before epilogue/exit stubs)
+    uint8_t ymm_reg[T2_MAX_YMM_SLOTS];        // pool slot s in 0..7: x86 ymm 8..15, or 0 if unused
+    uint8_t ymm_vreg[T2_MAX_YMM_SLOTS];       // ARM64 vreg (0..31) backing pool slot s
+    uint8_t ymm_wr_mask;                      // bit s (0..7): slot s may be written in loop body (dirty)
+    uint8_t stk_cnt;                          // 0..2 promoted stack slots
+    uint8_t stk_base;                         // x86 base GPR index (4=RSP, 5=RBP)
+    uint8_t stk_dirty_mask;                   // bit k (0..1): slot k is written in loop body (needs trap writeback)
+    uint8_t stk_sz[T2_MAX_STK_SLOTS];         // 4 or 8 bytes
+    uint8_t stk_phys[T2_MAX_STK_SLOTS];       // ARM64 GPR index (29=S5, 24=S4)
+    uint8_t flags;                            // T2_META_FLAG_ACTIVE when resident YMM, borrowed XMM, or dirty stack exists
+    uint8_t borrow_cnt;                       // 0..2 borrowed unused guest XMM regs saved in EngineCtx.t2_saved_xmm
+    uint8_t borrow_vreg[T2_MAX_BORROW_XMM];   // guest XMM index (0..15) saved in t2_saved_xmm[j]
+    uint8_t pad[4];
+    int64_t stk_disp[T2_MAX_STK_SLOTS];       // signed displacement from stk_base
+    uint64_t rsvd;
+} T2TrapMeta;
+_Static_assert(sizeof(T2TrapMeta) == 64, "T2TrapMeta must be 64 bytes");
+
+static inline uint32_t engine_p0_slot_word_base(uint32_t slot) {
+    return slot < 2U ? slot * P0_SLOT_WORDS : (CC_T2_WORD0 + CC_T2_WORDS + (slot - 2U) * P0_SLOT_WORDS);
+}
+static inline int engine_p0_slot_of_word(uint32_t word) {
+    if (word < P0_SLOT_WORDS) return 0;
+    if (word < P0_SLOT_WORDS * 2U) return 1;
+    if (word >= CC_T2_WORD0 + CC_T2_WORDS && word < CC_T2_WORD0 + CC_T2_WORDS + P0_SLOT_WORDS) return 2;
+    if (word >= CC_T2_WORD0 + CC_T2_WORDS + P0_SLOT_WORDS && word < CC_T2_WORD0 + CC_T2_WORDS + P0_SLOT_WORDS * 2U) return 3;
+    return -1;
+}
+_Static_assert(CC_T2_OFF + CC_T2_SIZE + 2ULL * P0_SLOT_BYTES <= CC_SIZE, "P0 ring slots + CC_T2 exceed CC_SIZE");
+_Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
+_Static_assert(OFF_META_T2 + 2ULL * T2_BLOCKS_MAX * sizeof(T2TrapMeta) <= OFF_PCMAP_T2, "OFF_META_T2 runs past OFF_PCMAP_T2");
+_Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OFF_PCMAP_T2 runs past OFF_SMC_MAX");
+_Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_HASH, "OFF_SMC_HITS runs past OFF_HASH");
+_Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_PIC_TABLE, "vCPU contexts overlap OFF_PIC_TABLE");
+_Static_assert(OFF_PIC_TABLE + PIC_TABLE_BYTES <= OFF_CTX_END, "OFF_PIC_TABLE exceeds OFF_CTX_END");
+_Static_assert(OFF_FEX_L1 - OFF_CTX == (4ULL << 20), "OFF_FEX_L1 must remain exactly 4 MiB past OFF_CTX for vectors.s and L1 inline probes");
+_Static_assert(OFF_STUBS_HI + (2ULL << 20) <= OFF_PT, "part 0 code cache + high stubs run past OFF_PT");
+_Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_HASH, "part 0 pcmap runs past OFF_HASH");
+_Static_assert(OFF_RSTACKS + MAX_VCPUS * MAX_VIEWS * (32ULL << 10) <= OFF_STUBS2, "return stacks run past OFF_STUBS2");
+_Static_assert(OFF_STUBS2_HI + (2ULL << 20) <= OFF_BLOCKS2, "part 1 code cache + high stubs run past OFF_BLOCKS2");
+_Static_assert(OFF_BLOCKS2 + BLOCKS_MAX_PRIV * 32ULL <= OFF_PCMAP2, "part 1 blocks run past OFF_PCMAP2");
+_Static_assert(OFF_PCMAP2 + PCMAP_BYTES <= PRIV_SIZE, "part 1 pcmap runs past PRIV_SIZE");
 
 // RAM alias, EL1 only: x86 GPA + RAM_ALIAS_VA reaches guest RAM for the monitor's walker.
 #define RAM_ALIAS_VA 0xF10000000000ULL
@@ -87,6 +181,10 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define STUB_OFF_REP_PAGE_STOS 0x380ULL
 #define STUB_OFF_REP_PAGE_STOS_HEAD 0x3C0ULL
 #define STUB_OFF_REP_PAGE_END 0x400ULL
+#define STUB_OFF_FEX_ENTER 0x400ULL
+#define STUB_OFF_FEX_EXIT_LINKER 0x5F8ULL
+#define STUB_OFF_FEX_EXIT 0x600ULL
+#define STUB_OFF_FEX_EXIT_NATIVE 0x690ULL
 
 #define RSTACK_BYTES (16ULL << 10)
 #define RSTACK_SLOT (32ULL << 10)
@@ -97,6 +195,8 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
 #define PI_PT 2 // a shadow page tracks this frame as a guest page table
 #define PI_RAM 4 // RAM, as opposed to a device hole
 #define PI_DIRECT 8 // device memory mapped straight into the VM: shadows may point at it, and nothing else about RAM holds
+#define PI_NOTE 16 // pending DMA/TCG write notification in note_ring / overflow scan
+#define PI_HOT_SMC 32 // frame hit repeated cross-page SMC: stays writable (no PI_CODE), blocks verify guest bytes at entry
 
 // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
 enum {
@@ -107,6 +207,9 @@ enum {
     SVC_DEAD, // this block was invalidated; ELR-4 finds it
     SVC_STOP, // literal: u32 stop reason index
     SVC_SINGLE_DONE, // end of a one-off single-instruction block, literal target follows
+    SVC_FEX_LINK, // FEX direct branch lazy linker: ELR points to 4 movz/movk words
+    SVC_PIC_FILL, // Polymorphic/monomorphic inline PIC one-time way fill: x16 target, ELR points to 4 u32 meta words (off_br, off_gate, pic_slot, is_call)
+    SVC_SMC_STALE, // PI_HOT_SMC entry byte/CRC mismatch: ELR points to u64 entry_rip; kills only this stale block and re-translates
     // x86 events
     SVC_SYSCALL = 16, // x16 next rip
     SVC_SYSRET,
@@ -139,6 +242,8 @@ enum {
     SVC_STR, // result x16
     SVC_LLDT,
     SVC_SLDT,
+    SVC_VERR, // x16 selector, updates ZF in SPSR
+    SVC_VERW, // x16 selector, updates ZF in SPSR
     SVC_MOV_SEG_WRITE, // x16 segment index, x17 selector
     SVC_MOV_SEG_READ, // x16 segment index, result x16
     SVC_IN, // x16 port, x17 size, result x16
@@ -163,6 +268,7 @@ enum {
     SVC_H_PCMPISTRI, // x16, x17 the first operand, x22, x23 the second, x24 imm8. x16 the index, x22 to x24 flags as data
     SVC_H_RMWFLAGS_UNUSED,
     SVC_REP_PAGE = 71, // internal only: exact page-REP stub head; x17=32/element bytes
+    SVC_LSL = 72, // x16 selector, returns 32-bit limit in x16 and updates ZF in SPSR
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -200,6 +306,9 @@ enum {
     HC_VIEW_FORGET, // a[0] view: empty its lookup table, as a slot above a shared directory changed
     HC_CALL_TAIL, // a[0] a cross-key call/jump site, a[1] its x86 target: use a view lookup without repeatedly entering the monitor
     HC_CODE_FETCH_RETRY, // a[0] ARM pc, a[1] x86 block entry or 0, a[2] this vCPU's retry count (only the first few are reported)
+    HC_APIC_TPR, // a[0] new TPR (bits 7:4): hybrid mode fast-path for CR8/TPR writes without TCG fallback
+    HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
+    HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
 };
 
 // Stop reasons for HC_STOP.
@@ -319,7 +428,7 @@ typedef struct {
     uint32_t clts_on_host;
     uint64_t tsc_ns_offset, tsc_num, tsc_den; // TSC = ns + ns * num / den + tsc_offset; see tsc_counter_offset below.
     // Frames written behind the monitor's back (DMA, TCG), holding code or page tables. Many producers, consumed in the monitor.
-    uint32_t note_head, note_tail, note_overflow, pad4;
+    uint32_t note_head, note_tail, note_overflow, apic_irr_prio;
     uint32_t note_ring[256]; // frame + 1
     uint64_t stat_note_code, stat_note_pt, stat_nm, stat_pt_stale, stat_links_here, stat_stack_deepest;
     uint64_t stat_vector[256], vector_last_rip[256], vector_last_err[256], vector_last_cr3[256]; // every delivery, software int and #GP included
@@ -370,13 +479,100 @@ typedef struct {
     // cores only this vCPU's own ISB discards instructions fetched before that write.
     uint64_t code_gen __attribute__((aligned(8)));
     uint64_t code_synced;
+    // Extreme Fast x87 shadow IEEE-754 double cache: bit p of fp_d_valid means fp_d[p] is authoritative.
+    // Lazy-flushed back to mm[p]/fp_exp[p] on SVC_X87, FXSAVE, HC_FALLBACK, and HC_BOUNDARY.
+    uint64_t fp_d_valid;
+    uint64_t fp_d[8];
+    uint64_t xcr0;
+    uint64_t pad_ymm;
+    uint64_t ymm_hi[16][2] __attribute__((aligned(16)));
+    uint64_t cpuid0_cached;
+    uint64_t cpuid0_eax_ebx;
+    uint64_t cpuid0_ecx_edx;
+    uint32_t mon_irq_taken;
+    uint32_t pad_mon_irq_taken;
+    // Hybrid EL1 fast paths (LAPIC deferred edge-EOI, HPET main counter, platform MSRs). Append-only.
+    uint32_t hybrid_apic_vapic;
+    uint32_t hybrid_eoi_pending;
+    uint64_t hybrid_apic_base_msr;
+    uint64_t msr_core_thread_count;
+    // VM-wide HPET counter calibration in c0 (seqlock: even = stable, odd = updating). Read-only in EL1.
+    uint32_t hpet_fast_seq;
+    uint32_t hpet_fast_enabled;
+    int64_t hpet_fast_offset_ns;
+    uint64_t hpet_fast_expire_ns;
+    uint64_t hpet_fast_floor_tick;
+    // Part 0 ring-generation block counts + Tier-2 hot-loop tables & IRQ sampling ring. Append-only.
+    uint32_t p0_ring_active;
+    uint32_t p0_ring_pad;
+    uint64_t p0_slot_block_count[P0_SLOTS];
+    uint64_t p0_slot_gen[P0_SLOTS];
+    uint64_t t2_block_count[2];
+    uint32_t t2_sample_head;
+    uint32_t t2_sample_pad;
+    uint64_t t2_sample_ring[T2_SAMPLE_RING];
+    // Stage-1 huge pages (2 MiB L2 Block + 64 KiB PTE_CONT). Append-only.
+    uint32_t hugepages_disabled; // bit 0: disable 2 MiB L2 block, bit 1: disable 64 KiB PTE_CONT
+    uint32_t hugepages_pad;
+    uint64_t stat_hp_2m_fills;
+    uint64_t stat_hp_2m_splits;
+    uint64_t stat_hp_64k_fills;
+    uint64_t stat_hp_64k_breaks;
+    // Opt-in EL1 exact CNTVCT_EL0 time slicing (LC_HVDBT_PROFILE). Append-only.
+    uint32_t profile_el1_ticks;
+    uint32_t profile_el1_pad;
+    uint64_t stat_el1_sync_svc_ticks;
+    uint64_t stat_el1_sync_dabt_ticks;
+    uint64_t stat_el1_irq_ticks;
+    uint64_t stat_el1_hvc_ticks;
+    // Dynamic HVF-exposed ARM64 ISA capabilities (ISA_FEAT_*), probed in EL1 mon_init on vCPU 0. Append-only.
+    uint32_t isa_features;
+    uint32_t isa_features_pad;
+    // Per-vCPU active view PIC epoch (always >= 2; shared view_epoch[] lives in page 0 of OFF_PIC_TABLE). Append-only.
+    uint64_t pic_epoch;
+    // Fine-grained shadow PT lock ablation switch (LC_HVDBT_GLOBAL_MON_LOCK=1 forces legacy global mon_lock). Append-only.
+    uint32_t global_mon_lock;
+    // Opt-in user-mode JIT Fast Path 1/2/3 & PI_HOT_SMC (LC_HVDBT_HOT_SMC=1; default 0 avoids Chrome V8 p1 churn).
+    uint32_t opt_hot_smc;
+    // Tier-2 borrowed unused guest XMM save area (saved in Preheader, restored on exit or trap). Append-only.
+    uint64_t t2_saved_xmm[T2_MAX_BORROW_XMM][2] __attribute__((aligned(16)));
+    // Hybrid lockless Fast-IPI state (Fixed edge-triggered IPIs bypass QEMU BQL). Append-only.
+    uint32_t hybrid_in_engine;       // 1 while inside engine_run(); cleared with SEQ_CST under BQL before draining IRR
+    uint32_t hybrid_hlt_polling;     // 1 while spinning inside EL1 SVC_HLT poll loop (0-VM-exit wake target)
+    uint32_t hybrid_apic_active;     // 1 when QEMU LAPIC is SW-enabled in xAPIC mode (no x2APIC)
+    uint32_t hybrid_apic_id;         // Mirrored QEMU apic->id (8-bit physical ID)
+    uint32_t hybrid_apic_ldr;        // Mirrored QEMU apic->log_dest (8-bit logical dest)
+    uint32_t hybrid_apic_dfr;        // Mirrored QEMU apic->dest_mode (0xf=flat, 0x0=cluster)
+    uint32_t hybrid_fast_irr_prio;   // Highest priority (vec & 0xf0) across fast-IPI apic_host_irr|apic_irr
+    uint32_t hybrid_fast_ipi_pad;
+    uint64_t stat_fast_ipi_el1;      // Fast IPIs delivered purely in EL1 with 0 VM exits
+    uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
 } EngineCtx;
+// Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
+typedef struct {
+    uint64_t seq;
+    uint64_t view_epoch[MAX_VIEWS];
+} PicEpochTable;
+_Static_assert(sizeof(PicEpochTable) <= (PIC_FIRST_SLOT * PIC_ENTRY_BYTES),
+               "PicEpochTable must fit inside page 0 of OFF_PIC_TABLE");
+// Dynamic HVF-exposed ARM64 ISA feature bits (probed from EL1 ID registers in mon_init on vCPU 0).
+#define ISA_FEAT_DP   (1U << 0) // ID_AA64ISAR0_EL1.DP [47:44] >= 1 (SDOT/UDOT; Apple M1+)
+#define ISA_FEAT_I8MM (1U << 1) // ID_AA64ISAR1_EL1.I8MM [55:52] >= 1 (USDOT/SUDOT; Apple M4/M5+)
+_Static_assert((__builtin_offsetof(EngineCtx, pic_epoch) & 7ULL) == 0 &&
+               __builtin_offsetof(EngineCtx, pic_epoch) < 32768ULL,
+               "EngineCtx.pic_epoch must fit 8B-aligned unsigned LDR immediate");
+_Static_assert((__builtin_offsetof(EngineCtx, t2_saved_xmm) & 15ULL) == 0 &&
+               __builtin_offsetof(EngineCtx, t2_saved_xmm) < 32768ULL,
+               "EngineCtx.t2_saved_xmm must be 16B-aligned and fit unsigned 128-bit LDR/STR immediate");
+_Static_assert(sizeof(EngineCtx) <= 32768, "EngineCtx must stay below the +32 KB per-vCPU scratch region");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these two from x18 with fixed offsets.
 #define CTX_CODE_GEN_OFFSET 30680
 #define CTX_CODE_SYNCED_OFFSET 30688
+#define CTX_YMM_HI_OFFSET 30784
 _Static_assert(__builtin_offsetof(EngineCtx, code_gen) == CTX_CODE_GEN_OFFSET, "update CTX_CODE_GEN in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, code_synced) == CTX_CODE_SYNCED_OFFSET, "update CTX_CODE_SYNCED in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, ymm_hi) == CTX_YMM_HI_OFFSET, "update CTX_YMM_HI in Monitor/vectors.s");
 
 // Block table, one entry per translated block, ordered by arm_off because the code cache only grows.
 typedef struct {

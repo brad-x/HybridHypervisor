@@ -261,10 +261,10 @@ static void test_host_changes_cr3(u64 root) {
     *pte_of(root, TEST_VA + 0x10000) = a | PRESENT_RW;
     *pte_of(root2, TEST_VA + 0x10000) = b | PRESENT_RW;
     CHECK(*(volatile u64 *)(TEST_VA + 0x10000) == 0xAAAA);
-    __asm__ volatile("mov %0, %%r12\n mov $4, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x00, 0xE0\n jnz 1f\n 1:\n"
+    __asm__ volatile("mov %0, %%r12\n mov $4, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x01, 0xE0\n"
                      :
                      : "r"(root2)
-                     : "r12", "r13", "r14", "cc"); // verr ax, its ZF read so that it stops
+                     : "r12", "r13", "r14", "rax"); // smsw eax
     CHECK(read_cr3() == root2);
     CHECK(*(volatile u64 *)(TEST_VA + 0x10000) == 0xBBBB);
     write_cr3(root);

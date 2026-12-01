@@ -28,6 +28,16 @@ final class CMachine: EngineMachine {
     func waitForInterrupt(deadlineNanos: UInt64) -> Bool { ops.wait_for_interrupt(ops.opaque, deadlineNanos) }
     func apicEOI(vector: UInt8) { ops.apic_eoi(ops.opaque, vector) }
     func apicICR(_ icr: UInt64) { ops.apic_icr(ops.opaque, icr) }
+    func apicTPR(_ tpr: UInt8) { ops.apic_tpr?(ops.opaque, tpr) }
+    func vmport(regs: inout [UInt64], port: UInt16, size: Int, isWrite: Bool) -> Bool {
+        guard let fn = ops.vmport else { return false }
+        return regs.withUnsafeMutableBufferPointer { buf in
+            fn(ops.opaque, buf.baseAddress!, port, UInt32(size), isWrite)
+        }
+    }
+    func apicFastIpiWake(_ tcgWakeMask: UInt32) {
+        ops.apic_fast_ipi_wake?(ops.opaque, tcgWakeMask)
+    }
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws {
         throw EngineError.stop("syscall with no shim: the C API is the kernel model")
     }
@@ -177,6 +187,79 @@ public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64
 @_cdecl("engine_set_irq_line")
 public func engine_set_irq_line(_ h: OpaquePointer, _ level: Bool) { engine_ctx_set_irq_line(handle(h).engine.ctx, level) }
 
+@_cdecl("engine_apic_shared_ptrs")
+public func engine_apic_shared_ptrs(
+    _ h: OpaquePointer,
+    _ tprOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ irrPrioOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.ctx)
+    tprOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_tpr)!).assumingMemoryBound(to: UInt32.self)
+    irrPrioOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr_prio)!).assumingMemoryBound(to: UInt32.self)
+}
+
+@_cdecl("engine_apic_eoi_ptrs")
+public func engine_apic_eoi_ptrs(
+    _ h: OpaquePointer,
+    _ isrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ tmrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ vapicOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ eoiPendingOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.ctx)
+    isrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_isr)!).assumingMemoryBound(to: UInt32.self)
+    tmrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_tmr)!).assumingMemoryBound(to: UInt32.self)
+    vapicOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_vapic)!).assumingMemoryBound(to: UInt32.self)
+    eoiPendingOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_eoi_pending)!).assumingMemoryBound(to: UInt32.self)
+}
+
+@_cdecl("engine_apic_fast_ipi_ptrs")
+public func engine_apic_fast_ipi_ptrs(
+    _ h: OpaquePointer,
+    _ hostIrrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ irrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ fastIrrPrioOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ inEngineOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicActiveOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicIdOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicLdrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicDfrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.ctx)
+    hostIrrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_irr)!).assumingMemoryBound(to: UInt32.self)
+    irrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr)!).assumingMemoryBound(to: UInt32.self)
+    fastIrrPrioOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_fast_irr_prio)!).assumingMemoryBound(to: UInt32.self)
+    inEngineOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_in_engine)!).assumingMemoryBound(to: UInt32.self)
+    apicActiveOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_active)!).assumingMemoryBound(to: UInt32.self)
+    apicIdOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_id)!).assumingMemoryBound(to: UInt32.self)
+    apicLdrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_ldr)!).assumingMemoryBound(to: UInt32.self)
+    apicDfrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_dfr)!).assumingMemoryBound(to: UInt32.self)
+}
+
+@_cdecl("engine_set_platform_msrs")
+public func engine_set_platform_msrs(_ h: OpaquePointer, _ apicBaseMsr: UInt64, _ coreThreadCount: UInt64) {
+    let c = handle(h).engine.ctx
+    c.pointee.hybrid_apic_base_msr = apicBaseMsr
+    c.pointee.msr_core_thread_count = coreThreadCount
+}
+
+@_cdecl("engine_hpet_fast_ptrs")
+public func engine_hpet_fast_ptrs(
+    _ h: OpaquePointer,
+    _ seqOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ enabledOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ offsetNsOut: UnsafeMutablePointer<UnsafeMutablePointer<Int64>?>,
+    _ expireNsOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt64>?>,
+    _ floorTickOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt64>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.firstContext)
+    seqOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_seq)!).assumingMemoryBound(to: UInt32.self)
+    enabledOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_enabled)!).assumingMemoryBound(to: UInt32.self)
+    offsetNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_offset_ns)!).assumingMemoryBound(to: Int64.self)
+    expireNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_expire_ns)!).assumingMemoryBound(to: UInt64.self)
+    floorTickOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_floor_tick)!).assumingMemoryBound(to: UInt64.self)
+}
+
 @_cdecl("engine_set_tsc")
 public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: UInt64, _ num: UInt64, _ den: UInt64) {
     handle(h).engine.setTSC(nsOffset: nsOffset, tscOffset: tscOffset, num: num, den: den)
@@ -237,6 +320,9 @@ public func engine_request_exit(_ h: OpaquePointer) { handle(h).engine.requestSt
 @_cdecl("engine_request_boundary")
 public func engine_request_boundary(_ h: OpaquePointer) { handle(h).engine.requestBoundary() }
 
+@_cdecl("engine_request_boundary_local")
+public func engine_request_boundary_local(_ h: OpaquePointer) { handle(h).engine.requestBoundaryLocal() }
+
 @_cdecl("engine_kick")
 public func engine_kick(_ h: OpaquePointer) { handle(h).engine.interruptRequested() }
 
@@ -280,6 +366,8 @@ extension Engine {
         s.cpl = c.pointee.cpl
         s.mxcsr = mxcsr()
         readXMM(into: &s)
+        s.xcr0 = c.pointee.xcr0
+        s.ymm_hi = c.pointee.ymm_hi
         s.mm = c.pointee.mm
         s.fp_exp = c.pointee.fp_exp
         s.fp_top = c.pointee.fp_top
@@ -307,6 +395,7 @@ extension Engine {
         s.hybrid_apic_page = c.pointee.hybrid_apic_page
         s.hybrid_icr_lo = c.pointee.apic_icr_lo
         s.hybrid_icr_hi = c.pointee.apic_icr_hi
+        s.hybrid_tpr = c.pointee.apic_tpr
         s.irq_shadow = s.rip == c.pointee.irq_shadow_rip ? 1 : 0
         s.compat = c.pointee.compat
         s.seg_bad = c.pointee.seg_bad
@@ -354,8 +443,11 @@ extension Engine {
         c.pointee.hybrid_apic_page = s.hybrid_apic_page
         c.pointee.apic_icr_lo = s.hybrid_icr_lo
         c.pointee.apic_icr_hi = s.hybrid_icr_hi
+        c.pointee.apic_tpr = s.hybrid_tpr
         c.pointee.resume_mxcsr = s.mxcsr
         writeXMM(from: s)
+        c.pointee.xcr0 = s.xcr0
+        c.pointee.ymm_hi = s.ymm_hi
         c.pointee.mm = s.mm
         c.pointee.compat = s.compat
         c.pointee.seg_bad = s.seg_bad
