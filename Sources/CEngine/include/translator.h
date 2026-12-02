@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "engine_abi.h"
+#include "tr_profile.h"
 
 enum {
     TR_REUSE_DISABLED, TR_REUSE_NO_SLOT, TR_REUSE_NOT_DEAD, TR_REUSE_RIP, TR_REUSE_KEY,
@@ -41,6 +42,7 @@ typedef struct {
     uint64_t fetch_fault_va; // nonzero: the instruction runs onto this unmapped or non-executable page
     uint64_t frames[2]; // GPA frames the block was read from (second is ~0 when unused)
     bool flushed; // the code cache was reset to make room: every pointer into it is stale
+    bool needs_flush; // multi-vCPU translation saw cache/table full and requires host parked flush + retry
     int key; // the translation domain of the target: tr_link needs it
     uint64_t unprotected; // nonzero: nothing translated, as this frame must be write-protected first (gpa + 1)
 } TrResult;
@@ -50,15 +52,37 @@ void tr_init(const TrConfig *config);
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single);
+// As above, but do not start a FEX translation for a cold block.
+TrResult tr_translate_native(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single);
+
+// 16-core lock-free parallel translation split (1-lock fast path):
+// 0) Unlocked (parallel across all vCPUs): tr_translate_try_prepare_unlocked(...) checks lock-free map/dead hints;
+//    if likely cold/AOT miss, immediately runs AOT lookup/reloc or decode+DAG+emit into TLS and returns true (ready for
+//    single-lock commit). Returns false on likely fast-hit, unprotected frame, or flush-needed (caller locks once).
+// 1) Under translatorLock: tr_translate_fast(...) resolves fast-hit/reuse/flush; returns false only if race missed hint.
+// 2) Unlocked: tr_translate_prepare() runs AOT/decode+emit into TLS (used on hint-miss fallback).
+// 3) Under translatorLock: tr_translate_commit(out) returns 1 (published/dup-discarded), 0 (SMC/PT race -> retry),
+//    or -1 (needs_flush -> caller runs parked flush and retries).
+// 4) Unlocked (after tr_link/tr_hash_insert + unlock): tr_translate_post() performs AOT record & Tier-2 promotion.
+bool tr_par_enabled(void);
+bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip);
+bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single, TrResult *out);
+void tr_translate_prepare(void);
+int tr_translate_commit(TrResult *out);
+void tr_translate_post(void);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
 void tr_link(uint64_t site, int kind, uint64_t arm, int key);
 
 // Installs a lookup entry in the view's indirect-branch table.
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
+// Records a translation in the block index the monitor reads. frame0/frame1: GPA, or ~0 for none.
+void tr_blkidx_note(int key, uint64_t rip, uint64_t arm, uint64_t frame0, uint64_t frame1);
 
 // Invalidates every block translated from a guest frame, in all views. Returns the count. why: a KILL_ value.
 int tr_invalidate_frame(uint64_t gpa, uint32_t why);
+// Extended invalidation: len==0||len>=4096 full frame, 1..4095 exact byte range on frame, 0xFFFFFFFF single block (arg0=rip, why=key, arm_word=entry_word).
+int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t arm_word);
 // Invalidates the blocks of one view at one x86 page (its mapping changed). unmoved: the page still maps the same frame.
 // keeper: this view holds the marks of a shared domain. Other views forget the domain's blocks here but do not kill them.
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);
@@ -75,6 +99,7 @@ void tr_flush_parked(bool everything);
 
 // Text for a stop reason written by the translator.
 const char *tr_stop_reason(uint32_t index);
+bool tr_reload_backend(const char *dylib_path);
 
 typedef struct {
     uint64_t blocks, insns, words;
@@ -114,6 +139,13 @@ typedef struct {
     // Exact matches versus the preceding retained observation: index (different_key * 2 + different_pfn).
     uint64_t compile_inputs_exact_joint[4];
     uint64_t page_rep_enabled; // configuration state, global and repeated; not a counter or per-vCPU value
+    // Persistent AOT code cache counters (zero when LC_HVDBT_AOT_CACHE is unset).
+    uint64_t aot_enabled, aot_loaded, aot_loaded_t2, aot_lookups, aot_hits_t1, aot_hits_t2, aot_misses;
+    uint64_t aot_reloc_failures, aot_eager_cc_links, aot_recorded_t1, aot_recorded_t2, aot_saves_ok, aot_saved_bytes, aot_reloc_ns;
+    // Parallel lock-free translation pipeline counters (global, repeated per vCPU).
+    uint64_t par_enabled, par_translates, par_fast_hits, par_dups, par_retries, par_fallbacks;
 } TrStats;
 TrStats tr_stats(void);
+void tr_aot_flush(void);
+void tr_set_lock_hooks(void (*unlock)(void *), void (*relock)(void *), void *ctx);
 

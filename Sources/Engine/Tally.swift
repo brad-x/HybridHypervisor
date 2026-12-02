@@ -418,6 +418,20 @@ public final class Tally: @unchecked Sendable {
         o += "page_rep_committed_prefixes \(c.stat_rep_page_prefixes)\n"
         o += "page_rep_committed_bytes \(c.stat_rep_page_bytes)\n"
         o += "Positive prefixes/bytes follow actual copy and architectural progress commit. Invocations include declines; async snapshots are not coherent.\n"
+        if t.aot_enabled != 0 {
+            let totalHits = t.aot_hits_t1 &+ t.aot_hits_t2
+            let hitRate = t.aot_lookups > 0 ? (Double(totalHits) * 100.0 / Double(t.aot_lookups)) : 0.0
+            let avgRelocNs = totalHits > 0 ? (Double(t.aot_reloc_ns) / Double(totalHits)) : 0.0
+            o += "\n== persistent AOT code cache (global, repeated per vCPU) ==\n"
+            o += "aot_loaded \(t.aot_loaded) aot_loaded_t2 \(t.aot_loaded_t2) aot_lookups \(t.aot_lookups) aot_hits_t1 \(t.aot_hits_t1) aot_hits_t2 \(t.aot_hits_t2) aot_misses \(t.aot_misses)\n"
+            o += String(format: "aot_hit_rate_pct %.2f aot_avg_reloc_ns %.1f aot_reloc_ms %.2f aot_eager_cc_links %llu aot_reloc_failures %llu\n",
+                        hitRate, avgRelocNs, Double(t.aot_reloc_ns) / 1_000_000.0, t.aot_eager_cc_links, t.aot_reloc_failures)
+            o += "aot_recorded_t1 \(t.aot_recorded_t1) aot_recorded_t2 \(t.aot_recorded_t2) aot_saves_ok \(t.aot_saves_ok) aot_saved_bytes \(t.aot_saved_bytes)\n"
+        }
+        if t.par_enabled != 0 {
+            o += "\n== parallel translation pipeline (global, repeated per vCPU) ==\n"
+            o += "par_translates \(t.par_translates) par_fast_hits \(t.par_fast_hits) par_dups \(t.par_dups) par_retries \(t.par_retries) par_fallbacks \(t.par_fallbacks)\n"
+        }
         if c.profile_mmu_observations != 0 {
             o += "\n== MMU observations (this vCPU; count/timing only, no skipped operations) ==\n"
             o += "mmu_observations_enabled \(c.profile_mmu_observations)\n"
@@ -606,6 +620,7 @@ public final class Tally: @unchecked Sendable {
         let counters: [(String, UInt64)] = [
             ("vm exits", engine.exitCount), ("fallbacks", fallbacks), ("boundary stops", boundaries),
             ("links made in the monitor", c.stat_links_here),
+            ("translations found in the monitor", c.stat_blkidx_hits),
             ("deepest monitor stack, bytes", c.stat_stack_deepest),
             ("shadow fills", c.stat_fills),
             ("dirty upgrades", c.stat_dirty), ("smc", c.stat_smc), ("page faults delivered", c.stat_pf_delivered),
@@ -616,10 +631,60 @@ public final class Tally: @unchecked Sendable {
             ("mmio through the host", c.stat_mmio), ("#NM from CR0.TS", c.stat_nm),
             ("code frames noted by DMA or TCG", c.stat_note_code),
             ("table frames noted by DMA or TCG", c.stat_note_pt), ("view evictions", c.stat_view_evictions),
-            ("pool reclaims", c.stat_pool_reclaim)
+            ("pool reclaims", c.stat_pool_reclaim),
+            ("hugepage 2M block fills", c.stat_hp_2m_fills),
+            ("hugepage 2M block splits", c.stat_hp_2m_splits),
+            ("hugepage 64K cont fills", c.stat_hp_64k_fills),
+            ("hugepage 64K cont breaks", c.stat_hp_64k_breaks)
         ]
         for (name, value) in counters {
             o += name.padding(toLength: 34, withPad: " ", startingAt: 0) + perSecond(value) + "\n"
+        }
+
+        let hvBase = engine.priv + Engine.hvSharedOffset
+        if hvBase.load(fromByteOffset: 0, as: UInt64.self) == Engine.hvSharedMagic,
+           hvBase.load(fromByteOffset: 0x0C, as: UInt32.self) != 0 {
+            let featEax = hvBase.load(fromByteOffset: 0x10, as: UInt32.self)
+            let enlEax = hvBase.load(fromByteOffset: 0x18, as: UInt32.self)
+            let spinAttempts = hvBase.load(fromByteOffset: 0x1C, as: UInt32.self)
+            let guestOsId = hvBase.load(fromByteOffset: 0x20, as: UInt64.self)
+            let hypercallMsr = hvBase.load(fromByteOffset: 0x28, as: UInt64.self)
+            let refTscMsr = hvBase.load(fromByteOffset: 0x30, as: UInt64.self)
+            let tscSeq = hvBase.load(fromByteOffset: 0x38, as: UInt32.self)
+            let cpuOff = Engine.hvCpuBaseOffset + Int(engine.cpuIndex) * Engine.hvCpuStride
+            func hvStat(_ idx: Int) -> UInt64 {
+                hvBase.load(fromByteOffset: cpuOff + idx * 8, as: UInt64.self)
+            }
+            o += "\n== Hyper-V enlightenments (EL1 fast paths) ==\n"
+            o += "hv_feat_eax \(hex(UInt64(featEax))) hv_enlighten_eax \(hex(UInt64(enlEax))) hv_spinlocks \(hex(UInt64(spinAttempts)))\n"
+            o += "hv_guest_os_id \(hex(guestOsId)) hv_hypercall_msr \(hex(hypercallMsr)) hv_ref_tsc_msr \(hex(refTscMsr)) hv_tsc_seq \(tscSeq) hv_apic_assist_msr \(hex(hvStat(0)))\n"
+            let hvRows: [(String, UInt64)] = [
+                ("hv_msr_time_ref_count", hvStat(1)),
+                ("hv_msr_ref_tsc_write", hvStat(2)),
+                ("hv_msr_eoi_total", hvStat(3)),
+                ("hv_msr_eoi_el1_fast", hvStat(4)),
+                ("hv_msr_tpr_read", hvStat(5)),
+                ("hv_msr_tpr_write", hvStat(6)),
+                ("hv_msr_icr_read", hvStat(7)),
+                ("hv_msr_icr_write", hvStat(8)),
+                ("hv_msr_apic_assist_write", hvStat(9)),
+                ("hv_msr_vp_index", hvStat(10)),
+                ("hv_msr_guest_os_id_write", hvStat(11)),
+                ("hv_msr_hypercall_write", hvStat(12)),
+                ("hv_hc_notify_long_spin_wait", hvStat(13)),
+                ("hv_hc_flush_va_space", hvStat(14)),
+                ("hv_hc_flush_va_list", hvStat(15)),
+                ("hv_hc_flush_va_space_ex", hvStat(16)),
+                ("hv_hc_flush_va_list_ex", hvStat(17)),
+                ("hv_hc_flush_gva_reps", hvStat(18)),
+                ("hv_hc_unknown", hvStat(19)),
+            ]
+            for (name, value) in hvRows {
+                o += name.padding(toLength: 34, withPad: " ", startingAt: 0) + perSecond(value) + "\n"
+            }
+            if hvStat(19) != 0 {
+                o += "hv_hc_last_unknown_rcx \(hex(hvStat(20)))\n"
+            }
         }
 
         o += "\n== events delivered by vector, ranked; last return rip, error code, bytes there ==\n"
