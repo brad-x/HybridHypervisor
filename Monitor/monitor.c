@@ -4633,6 +4633,14 @@ static void handle_data_abort(bool lower) {
             c->stat_mmio++;
             hostcall(HC_MMIO);
             r = c->req_r[0];
+            // Fast IPIs (self-IPIs above all) live only in the IRR/ISR of this vCPU, which the APIC in QEMU never sees.
+            // Windows polls IRR with interrupts off after sending itself one, so merge them into the read.
+            if (a.load && reg >= 0x200 && reg < 0x280) {
+                u32 i = (reg - 0x200) >> 4;
+                r |= c->apic_irr[i] | __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE);
+            } else if (a.load && reg >= 0x100 && reg < 0x180) {
+                r |= c->apic_isr[(reg - 0x100) >> 4];
+            }
             if (reg == 0x20 && a.load) {
                 me->hybrid_apic_id_val = (u32)r;
                 me->hybrid_apic_id_cached = 1;
