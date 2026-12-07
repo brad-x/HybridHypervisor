@@ -7134,6 +7134,10 @@ void tr_flush_parked(bool everything) {
         p0_pcmap_used[victim] = victim * P0_PCMAP_PER_SLOT;
         __atomic_store_n(&ctx_ptr->p0_slot_block_count[victim], 0ULL, __ATOMIC_RELEASE);
         pic_reset_p0_slot(victim);
+        // Inline PIC sites outside the victim (part 1, the other slots) may have cached a branch into it, and their patched
+        // b/bl would land in the cleared code: a new epoch for every view makes each of them miss once.
+        for (int v = 0; v <= view_high; v++)
+            pic_bump_view_epoch(v);
 
         if (reset_p1) {
             clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
