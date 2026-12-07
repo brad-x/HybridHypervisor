@@ -6470,6 +6470,12 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
     }
 }
 
+// The highest view with anything in its hash table: the host's own, or one the monitor filled from the block index.
+static int views_high(void) {
+    int m = (int)__atomic_load_n((u32 *)(cfg.priv + OFF_HVSHARE + HVSHARE_VIEW_HIGH), __ATOMIC_ACQUIRE);
+    return m > view_high ? m : view_high;
+}
+
 static u64 *hash_table(int view) { return (u64 *)(cfg.priv + OFF_HASH + (u64)view * HASH_BYTES); }
 
 static inline u32 crc32c64(u64 v) {
@@ -6702,7 +6708,7 @@ static void invalidate_shared_hashes(u32 idx, bool sample) {
     } else {
         if (cfg.invalidation_membership)
             stats.invalidation_membership_full_scans++;
-        for (int view = 0; view <= view_high; view++) {
+        for (int view = 0; view <= views_high(); view++) {
             if (sample)
                 hash_remove_profiled(view, hb->rip);
             else
@@ -7088,7 +7094,7 @@ void tr_flush_parked(bool everything) {
         memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
         memset(cfg.priv + OFF_BLKIDX, 0, BLKIDX_ENTRIES * sizeof(BlkIdxEntry));
         memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));
-        for (int v = 0; v <= view_high; v++)
+        for (int v = 0; v <= views_high(); v++)
             memset(hash_table(v), 0, HASH_BYTES);
         memset(cfg.priv + OFF_FEX_L1, 0, MAX_VCPUS * FEX_L1_BYTES);
         memset(hash_slots_used, 0, MAX_VIEWS * sizeof(u32));
@@ -7134,6 +7140,10 @@ void tr_flush_parked(bool everything) {
         p0_pcmap_used[victim] = victim * P0_PCMAP_PER_SLOT;
         __atomic_store_n(&ctx_ptr->p0_slot_block_count[victim], 0ULL, __ATOMIC_RELEASE);
         pic_reset_p0_slot(victim);
+        // Inline PIC sites outside the victim (part 1, the other slots) may have cached a branch into it, and their patched
+        // b/bl would land in the cleared code: a new epoch for every view makes each of them miss once.
+        for (int v = 0; v <= views_high(); v++)
+            pic_bump_view_epoch(v);
 
         if (reset_p1) {
             clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
@@ -7228,7 +7238,7 @@ void tr_flush_parked(bool everything) {
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
     memset(cfg.priv + OFF_BLKIDX, 0, BLKIDX_ENTRIES * sizeof(BlkIdxEntry));
     flush_dead_slots(everything);
-    for (int v = 0; v <= view_high; v++)
+    for (int v = 0; v <= views_high(); v++)
         memset(hash_table(v), 0, HASH_BYTES);
     memset(cfg.priv + OFF_FEX_L1, 0, MAX_VCPUS * FEX_L1_BYTES);
     memset(hash_slots_used, 0, MAX_VIEWS * sizeof(u32));
