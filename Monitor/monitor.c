@@ -2982,6 +2982,9 @@ static void view_insert_here(u32 view, u64 rip, u64 arm, const BlkIdxEntry *e, u
                 break;
             }
         }
+        u32 *view_high = (u32 *)PRIV(OFF_HVSHARE + HVSHARE_VIEW_HIGH); // the host may never have translated in this view
+        if (view > __atomic_load_n(view_high, __ATOMIC_RELAXED))
+            __atomic_store_n(view_high, view, __ATOMIC_RELEASE);
     }
     __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
 }
