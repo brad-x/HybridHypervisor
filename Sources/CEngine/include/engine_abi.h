@@ -169,6 +169,7 @@ _Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_HASH, "OFF_SMC_HITS runs past
 // EL0 read-only and EL1 writable at once. Only the monitor's inserts use it.
 #define HASH_ALIAS_VA (PRIV_VA + (2ULL << 30))
 #define HVSHARE_SLOTS_USED 64 // byte offset of the u32 per view
+#define HVSHARE_VIEW_HIGH 32 // byte offset of a u32: the highest view the monitor has put a block in, which the host's flushes cover
 // Blocks the host translated, by key and rip, so that the monitor finds one another view already has without a host call. Lossy:
 // a miss asks the host. Each entry has a sequence, odd while the host writes it. Frames are pfn + 1, 0 for none.
 #define OFF_BLKIDX (1001ULL << 20)
