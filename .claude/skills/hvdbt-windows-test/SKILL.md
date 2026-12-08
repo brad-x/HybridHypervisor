@@ -1,11 +1,13 @@
 ---
 name: hvdbt-windows-test
-description: Test or debug a Windows 11 guest under the hvdbt engine on the MacBook Air - fresh-overlay boots via qemuctl, the System32 hash check, guest programs, RAM dumps, the binary integrity monitor and its search tools. Use for any Windows-under-engine bug (corruption, BSOD, boot or logon hang) or to check an engine change against Windows.
+description: Test or debug a Windows 11 guest under the hvdbt engine on the test Mac - fresh-overlay boots via qemuctl, the System32 hash check, guest programs, RAM dumps, the binary integrity monitor and its search tools. Use for any Windows-under-engine bug (corruption, BSOD, boot or logon hang) or to check an engine change against Windows.
 ---
 
 # hvdbt Windows test
 
-Everything runs on the MacBook Air (`ssh Odyssey.local`). Leave the Air to these runs: no other heavy work while a batch is going. Always run through qemuctl, with the GUI (the user's real setup: cocoa gl=es, virtio-vga-gl Venus). Never headless, never a hand-rolled QEMU command line.
+> **Machines and paths.** This names roles, not machines: **the test Mac** (Apple silicon, macOS 27, Xcode 27, reached with `ssh $TEST_MAC`) and **the Intel Mac** (macOS 15, Xcode 26.3, where Claude's shell runs). `$SRC` is where the repositories are checked out, `$BENCH` the engine test bench on the test Mac, `$GLTEST` the GL test directory (test disk images, `run*.sh`, `tools/winid`, a CGWindowList helper that prints window ids) and `$W11D_TOOLS` the Windows debugging tools. Keep your own host names, paths and addresses in your Claude memory or a `CLAUDE.local.md`, not in this repository.
+
+Everything runs on the test Mac (`ssh $TEST_MAC`). Leave the test Mac to these runs: no other heavy work while a batch is going. Always run through qemuctl, with the GUI (the user's real setup: cocoa gl=es, virtio-vga-gl Venus). Never headless, never a hand-rolled QEMU command line.
 
 ## VMs and base image
 
@@ -15,7 +17,7 @@ Everything runs on the MacBook Air (`ssh Odyssey.local`). Leave the Air to these
 | `Windows/w11eng2` | The integrity-monitor build (`qemu-system-x86_64-im`). |
 | `Windows/w11test` | Plain TCG with 2 cores (no forcemulti). Use it for reference data and clean installs. |
 
-- `~/hvdbt-test/w11test/base/` holds disk0 (qcow2), efi_vars.fd and tpm. It's an unattended install (`unattend/autounattend.xml`) made under TCG, with local admin `claude`; the password is in `w11test/README` only.
+- `$BENCH/w11test/base/` holds disk0 (qcow2), efi_vars.fd and tpm. It's an unattended install (`unattend/autounattend.xml`) made under TCG, with local admin `claude`; the password is in `w11test/README` only.
 - Every run boots a fresh APFS-clone overlay of base, so runs never change base.
 - `ref/system32-dll.sha256` has 3,389 reference hashes, made under TCG.
 - `good/` holds verified clean copies of all those DLLs. If base ever changes, refresh both:
@@ -26,10 +28,10 @@ Everything runs on the MacBook Air (`ssh Odyssey.local`). Leave the Air to these
 
 ## One run: `engrun.sh`
 
-`~/hvdbt-test/w11test/engrun.sh LABEL [VM]`, with results in `w11test/runs/LABEL/`: summary, hashes, mismatches, files/, and boot/end screenshots. It boots, waits up to 240 s for the guest agent, hashes every System32 DLL against ref, follows up on any mismatches (rehash, then dump the file), and shuts down through the agent, falling back to a hard stop.
+`$BENCH/w11test/engrun.sh LABEL [VM]`, with results in `w11test/runs/LABEL/`: summary, hashes, mismatches, files/, and boot/end screenshots. It boots, waits up to 240 s for the guest agent, hashes every System32 DLL against ref, follows up on any mismatches (rehash, then dump the file), and shuts down through the agent, falling back to a hard stop.
 
 Environment options:
-- `PROG=name PROGARGS=… PROGTIME=s` uploads `~/w11d-tools/NAME.exe` and runs it in the guest first. The output goes to NAME.out.
+- `PROG=name PROGARGS=… PROGTIME=s` uploads `$W11D_TOOLS/NAME.exe` and runs it in the guest first. The output goes to NAME.out.
 - `GUESTCMD="powershell…"` runs a command, with output in guestcmd.out. `NOHASH=1` skips the hash check.
 - `DUMPCORRUPT=1` dumps guest RAM to mem.elf (~13 GB) when 1–40 hashes differ. `HOSTCORE=1` also saves a full QEMU process core.
 - Any `LC_HVDBT_*` variable goes through to QEMU (for example `LC_HVDBT_NO_T2=1`).
@@ -49,7 +51,7 @@ How to read the summary:
 
 ## Reboots and resets: `rebootrun.sh`
 
-`~/hvdbt-test/w11test/rebootrun.sh LABEL [N] [VM]`: one qemuctl session on a fresh overlay, then N guest reboots through the agent, waiting `BOOTWAIT` (default 240 s) for the agent each time. It checks the agent really went away, so a reboot that never happened can't pass. On a hang it saves `hangN.png` and registers, or a host sample if the vCPU is frozen in the engine. At the end it records any bugchecks from the session.
+`$BENCH/w11test/rebootrun.sh LABEL [N] [VM]`: one qemuctl session on a fresh overlay, then N guest reboots through the agent, waiting `BOOTWAIT` (default 240 s) for the agent each time. It checks the agent really went away, so a reboot that never happened can't pass. On a hang it saves `hangN.png` and registers, or a host sample if the vCPU is frozen in the engine. At the end it records any bugchecks from the session.
 - `CRASH=1` bugchecks the guest instead of rebooting it: monitor `nmi` → 0x80 NMI_HARDWARE_FAILURE, and Windows resets at HIGH_LEVEL. It first runs `bcdedit … recoveryenabled no`, `bootstatuspolicy ignoreallfailures` and `reagentc /disable`; without all three, back-to-back crashes land in WinRE "Automatic Repair", which has no agent. Use `BOOTWAIT=300`+ (the crash dump takes time). Killing `wininit.exe` doesn't work: it is a protected process.
 - `TALLY=1` and `VIM_HYBRID_WATCHDOG=1` as for engrun.
 - Batch loops: `fzloop.sh FIRST LAST` (engrun boots `fzN` with TALLY, watchdog, HANGDUMP and a SysWOW64+drivers hash as extra load) and `rbfz.sh` (rebootrun sessions of 12).
@@ -66,12 +68,12 @@ How to read the summary:
 
 ## Monitor symbols
 
-`python3 -I ~/w11d-tools/monsym.py MONITOR_MACHO ADDR…` (or `--report start.out`) names an address in the engine's private region: a monitor function from `nm -n`, or stubs / code cache (translated x86) / monitor data. Use the `monitor.macho` built from the same engine source as the binary under test (`~/hvdbt-test/w11gl/engine/.build/images/monitor.macho` matches tag hvdbt-2026.12.06; check with a byte search of the macho in the QEMU binary). The monitor text is linked at 0xF00000000000. SVC numbers in a stall report's ESR (low 16 bits) are the `SVC_*` enum in `engine_abi.h` (e.g. 0x23 = `SVC_MOV_CR_WRITE`).
+`python3 -I $W11D_TOOLS/monsym.py MONITOR_MACHO ADDR…` (or `--report start.out`) names an address in the engine's private region: a monitor function from `nm -n`, or stubs / code cache (translated x86) / monitor data. Use the `monitor.macho` built from the same engine source as the binary under test (`$BENCH/w11gl/engine/.build/images/monitor.macho` matches tag hvdbt-2026.12.06; check with a byte search of the macho in the QEMU binary). The monitor text is linked at 0xF00000000000. SVC numbers in a stall report's ESR (low 16 bits) are the `SVC_*` enum in `engine_abi.h` (e.g. 0x23 = `SVC_MOV_CR_WRITE`).
 
-## Guest tools (`~/w11d-tools`)
+## Guest tools (`$W11D_TOOLS`)
 
 - `qga.py SOCK "ps"` and `qga_put.py SOCK LOCAL GUESTPATH` talk to the guest agent. `typetext.py` types into the console.
-- Guest test programs are built with `/opt/local/bin/x86_64-w64-mingw32-gcc -O2` on the Air:
+- Guest test programs are built with `/opt/local/bin/x86_64-w64-mingw32-gcc -O2` on the test Mac:
   - `aescheck` is the AES regression test, the same file as HybridHypervisor `Tests/aes-round-key-exit.c`.
   - `gprcheck`, `ymmcheck` and `xmmtag` check user-mode register preservation.
 - Dump analysis:
@@ -80,8 +82,8 @@ How to read the summary:
   - `coresearch.py` does the same in a QEMU host core.
   - `bugcheck.py` decodes a BSOD.
 - To name the module at a kernel RIP, walk back page by page with readva to the `MZ` header and read the PE export name.
-- `findmod.py DUMP VA…` does that walk and prints the image base, the RVA and the CodeView record (`ntkrnlmp.pdb GUIDAGE`). It needs `readva_lib.py` (readva.py without its main part). Fetch the PDB with `curl -A "Microsoft-Symbol-Server/10.0.0.0" https://msdl.microsoft.com/download/symbols/NAME/GUIDAGE/NAME`, then name RVAs from `llvm-pdbutil-mp-22 dump --section-headers` plus `--publics` (on Excelsior; section VA + offset).
-- Volatility 3 in a venv on the Air (`~/hvdbt-test/vol/venv/bin/vol -f mem.elf …`) reads QEMU ELF dumps and fetches symbols itself (`windows.pslist`, `windows.modules`, `windows.bigpools`). Our plugins are in `~/hvdbt-test/vol/volplug/waits.py` (`-p volplug`):
+- `findmod.py DUMP VA…` does that walk and prints the image base, the RVA and the CodeView record (`ntkrnlmp.pdb GUIDAGE`). It needs `readva_lib.py` (readva.py without its main part). Fetch the PDB with `curl -A "Microsoft-Symbol-Server/10.0.0.0" https://msdl.microsoft.com/download/symbols/NAME/GUIDAGE/NAME`, then name RVAs from `llvm-pdbutil-mp-22 dump --section-headers` plus `--publics` (on the Intel Mac; section VA + offset).
+- Volatility 3 in a venv on the test Mac (`$BENCH/vol/venv/bin/vol -f mem.elf …`) reads QEMU ELF dumps and fetches symbols itself (`windows.pslist`, `windows.modules`, `windows.bigpools`). Our plugins are in `$BENCH/vol/volplug/waits.py` (`-p volplug`):
   - `waits.Waits [--pid …]`: every thread's state, wait reason, minutes since it last ran (ticks from KUSER_SHARED_DATA at 0xFFFFF78000000320, 64 Hz), and the type, address and SignalState of the object it waits on;
   - `waits.Stacks [--pid …]`: kernel-stack scan of waiting threads, naming qwords that point into modules (compare the low 48 bits: Volatility returns module bases without the top 16 bits);
   - `waits.Locks`: `!locks`, the ERESOURCEs on `ExpSystemResourcesList` with waiters and their owner PID/TID.
@@ -90,21 +92,21 @@ How to read the summary:
 ## Looking into the user's own VM (`~/.vmctl/Windows/Windows-11`)
 
 Read-only, through its sockets in the VM directory; never `stop`/`cont` it without asking (`dump-guest-memory` pauses it for ~2 min, 16 GB RAM → 21 GB ELF):
-- Screen: `screendump` is black with virtio-vga-gl. Capture the QEMU window instead: `~/glstack-test/tools/winid qemu` → `screencapture -x -o -l ID`.
+- Screen: `screendump` is black with virtio-vga-gl. Capture the QEMU window instead: `$GLTEST/tools/winid qemu` → `screencapture -x -o -l ID`.
 - Guest clock and build from KUSER_SHARED_DATA, on a vCPU that maps it (`cpu 0` first): `x /1gx 0xfffff78000000008` (interrupt time, 100 ns since boot), `0x…14` (system time, UTC FILETIME), `0x…320` (tick count), `x /1wx 0xfffff78000000260` (build number). Interrupt time not advancing = frozen guest; going backwards = it rebooted.
 - Disk: `info blockstats` (`idle_time_ns` of disk0); `info virtio-queue-status /machine/peripheral-anon/device[10]/virtio-backend N` against the guest's avail ring (`xp /1hx` at avail+2) and `used_event` (avail + 4 + 2×num) shows lost kicks or unconsumed completions.
 - Network: `netstat -ib` byte counters of `bridge100` twice.
 - A click through QMP (`qmp.sock`, usb-tablet): `input-send-event` with `abs` x/y scaled to 0–32767 over the window's content area, then `btn` down/up. Ask before clicking anything in the user's VM.
 - The guest agent isn't installed there, so `qga.py` hangs: use the monitor.
-- Evidence folders so far: `~/hvdbt-test/freeze-2026-12-07-w11-eoi`, `freeze-2026-12-07-w11-update` (NTFS deadlock: mem.elf, stacks-all.txt, waits-all.txt, locks.txt), `freeze-2026-12-08-w11-fwhang` (lost reboot: hang-regs.txt, hang-sample.txt).
+- Evidence folders so far: `$BENCH/freeze-2026-12-07-w11-eoi`, `freeze-2026-12-07-w11-update` (NTFS deadlock: mem.elf, stacks-all.txt, waits-all.txt, locks.txt), `freeze-2026-12-08-w11-fwhang` (lost reboot: hang-regs.txt, hang-sample.txt).
 
 ## Fault capture build
 
-`~/hvdbt-test/forensic_patch.py ENGINE_DIR` adds `tr_fault_forensics()`: at a monitor fault it prints `[fz]` lines to start.out (the branch before x30, the blocks at pc and x30, every u64 in the private region within [pc−512, pc+4] by region, every b/bl aimed there, block-index and HostBlock entries). It found the stale-hash bug in one capture. Builds keep their scripts: `-fz` (forensics), `-fx` (+ view fix), `-t910` (+ TSC and CPUID fixes).
+`$BENCH/forensic_patch.py ENGINE_DIR` adds `tr_fault_forensics()`: at a monitor fault it prints `[fz]` lines to start.out (the branch before x30, the blocks at pc and x30, every u64 in the private region within [pc−512, pc+4] by region, every b/bl aimed there, block-index and HostBlock entries). It found the stale-hash bug in one capture. Builds keep their scripts: `-fz` (forensics), `-fx` (+ view fix), `-t910` (+ TSC and CPUID fixes).
 
 ## Integrity monitor (debug build)
 
-The patch scripts in `~/hvdbt-test` are applied to the debug tree `~/hvdbt-test/w11gl` (QEMU 11.1.4 + gl patches; the engine source is in `engine/` with `.orig` copies).
+The patch scripts in `$BENCH` are applied to the debug tree `$BENCH/w11gl` (QEMU 11.1.4 + gl patches; the engine source is in `engine/` with `.orig` copies).
 
 Building a variant:
 1. Restore the `.orig` files.

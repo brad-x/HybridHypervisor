@@ -1,6 +1,6 @@
 ---
 name: windows-hvdbt-crash
-description: "Win11 corruption/BSODs under the hvdbt engine — SOLVED 2026-12-06 (AES round-key deferral in emit_sse.c, HybridHypervisor #3 merged); open: EFI-logo reboot hang, logon Welcome hang; harness/tools on the Air"
+description: "Win11 corruption/BSODs under the hvdbt engine — SOLVED 2026-12-06 (AES round-key deferral in emit_sse.c, HybridHypervisor #3 merged); open: EFI-logo reboot hang, logon Welcome hang; harness/tools on the test Mac"
 metadata:
   node_type: memory
   type: project
@@ -9,16 +9,16 @@ metadata:
 ---
 
 **UPDATE 2026-12-06 (later session) — read first.**
-- Engine tagged `hvdbt-2026.12.06` (ab52cd6). All merged: macports-custom #23 + homebrew-custom #6 (engine bump: port rev 11, formula rev 2) and #24 + #7 (reset fix: port rev 12, formula rev 3). The reset fix needed its own PRs because I pushed it to #23/#6's branch after they were merged — check a PR is still open before pushing more to it. The Air runs the fixed code labelled _11 (rebuilt from the branch); `port upgrade` would rebuild it as _12, same code — not done yet.
+- Engine tagged `hvdbt-2026.12.06` (ab52cd6). All merged: macports-custom #23 + homebrew-custom #6 (engine bump: port rev 11, formula rev 2) and #24 + #7 (reset fix: port rev 12, formula rev 3). The reset fix needed its own PRs because I pushed it to #23/#6's branch after they were merged — check a PR is still open before pushing more to it. The test Mac runs the fixed code labelled _11 (rebuilt from the branch); `port upgrade` would rebuild it as _12, same code — not done yet.
 - Skills saved 2026-12-06: local hvdbt-windows-test + qemu-hvdbt updated; repo PRs macports-custom #25, homebrew-custom #8, HybridHypervisor #4 (awaiting merge). Write-up: Obsidian `Brad-X/Claude/Windows 11 under the hvdbt engine - corruption and reset hang.md`.
 - **User decision 2026-12-06: NO overnight soak.** Keep the two open bugs in mind instead and catch them as they turn up in normal test runs (every engrun/rebootrun run now captures them):
   1. **Rare spontaneous Windows bugcheck** under the engine, ~1 boot in 40 since the AES fix (fz7, pkg3); stop code never captured yet → read `bugcheck.txt` / `minidump.dmp` of the run.
   2. **Engine freeze**: one vCPU spins inside hv_vcpu_run and ignores stop kicks (rb-fix1, during an orderly shutdown; ~1 in 70). With TALLY=1 the stall report's kick pc/lr + freeze-sym.txt say where.
-- Packaged 11.1.4_11 +gl installed on the Air; w11eng has NO QEMU_CUSTOM_BINARY (backup vm.yml.bak-aesfix). pkg1–8: aescheck 0 bad, 7/8 hash boots clean.
-- **EFI-logo hang SOLVED (reset path):** hvdbt_reset didn't clear the engine's shared APIC words (apic_tpr read back by patch 0004's apic_hvdbt_sync_tpr on every PPR; apic_isr/tmr + hybrid_eoi_pending copied over QEMU's ISR). After a reset at HIGH_LEVEL (bugcheck) the firmware ran with TPR 0xf0, timer vector 0x20 masked. Signature in stall report: `apic: ... tpr 0xf0 ... lvt-timer 0x20020`, IRR word 1 bit 0. Fix = ~/hvdbt-test/rstfix_patch.py (also in the PRs). Stock 2/2 hang, fix 7/7 (NMI-forced bugchecks); packaged branch build (installed on the Air, 06:25 rebuild) 6/6 + 2 more past firmware. rebootrun CRASH mode also runs `reagentc /disable` (bcdedit alone still let WinRE in). Orderly reboots never hit it. Cold-boot hangs (eng4) are NOT explained by this — recheck if they recur.
-- Test tools: `~/hvdbt-test/w11test/rebootrun.sh LABEL [N]` (CRASH=1 = monitor `nmi` → bugcheck 0x80; sets bcdedit recoveryenabled no / bootstatuspolicy ignoreallfailures, else WinRE "Automatic Repair" after 2 crashes). engrun.sh: HANGDUMP=1, VIM_HYBRID_WATCHDOG passthrough, kill -9 if hardstop fails. Debug binary w11gl/build/qemu-system-x86_64-rstfix (w11gl engine emit_sse.c = tag 12.06; old one in w11gl/emit_sse.c.pre-rstfix). wininit.exe is PPL: taskkill can't bugcheck.
+- Packaged 11.1.4_11 +gl installed on the test Mac; w11eng has NO QEMU_CUSTOM_BINARY (backup vm.yml.bak-aesfix). pkg1–8: aescheck 0 bad, 7/8 hash boots clean.
+- **EFI-logo hang SOLVED (reset path):** hvdbt_reset didn't clear the engine's shared APIC words (apic_tpr read back by patch 0004's apic_hvdbt_sync_tpr on every PPR; apic_isr/tmr + hybrid_eoi_pending copied over QEMU's ISR). After a reset at HIGH_LEVEL (bugcheck) the firmware ran with TPR 0xf0, timer vector 0x20 masked. Signature in stall report: `apic: ... tpr 0xf0 ... lvt-timer 0x20020`, IRR word 1 bit 0. Fix = $BENCH/rstfix_patch.py (also in the PRs). Stock 2/2 hang, fix 7/7 (NMI-forced bugchecks); packaged branch build (installed on the test Mac, 06:25 rebuild) 6/6 + 2 more past firmware. rebootrun CRASH mode also runs `reagentc /disable` (bcdedit alone still let WinRE in). Orderly reboots never hit it. Cold-boot hangs (eng4) are NOT explained by this — recheck if they recur.
+- Test tools: `$BENCH/w11test/rebootrun.sh LABEL [N]` (CRASH=1 = monitor `nmi` → bugcheck 0x80; sets bcdedit recoveryenabled no / bootstatuspolicy ignoreallfailures, else WinRE "Automatic Repair" after 2 crashes). engrun.sh: HANGDUMP=1, VIM_HYBRID_WATCHDOG passthrough, kill -9 if hardstop fails. Debug binary w11gl/build/qemu-system-x86_64-rstfix (w11gl engine emit_sse.c = tag 12.06; old one in w11gl/emit_sse.c.pre-rstfix). wininit.exe is PPL: taskkill can't bugcheck.
 - **Hunt after the fixes (2026-12-06, installed 11.1.4_11 with the reset fix):** fz1–36 hash boots (fz17+ with GUESTCMD SysWOW64+drivers hash) + rbfz1–2 (24 orderly reboots): 1 spontaneous bugcheck (fz7, during hash; reset + recovered; stop code not captured — capture added after), 0 freezes, 0 logo hangs. Old "freeze mid-hash" runs (eng6/9/14, pkg3) = bugcheck + (pre-fix) reset hang. Old "cold-boot logo hangs" (eng4, norng2, imC12, imF29, watch1, ahci2) all predate the AES fix and look like the same reset hang after an early crash (unproven; no watchdog then).
-  - Tooling: engrun.sh TALLY=1 (per-run LC_HVDBT_TALLY → live kick pc/lr in stall reports), freeze capture (sample + ~/w11d-tools/monsym.py on w11gl/engine/.build/images/monitor.macho, identical to installed), crash events 1001/41/6008 + this run's minidump after every hash. rebootrun.sh has TALLY, freeze capture and an end-of-session crash-event check. Loops: fzloop.sh FIRST LAST, rbfz.sh.
+  - Tooling: engrun.sh TALLY=1 (per-run LC_HVDBT_TALLY → live kick pc/lr in stall reports), freeze capture (sample + $W11D_TOOLS/monsym.py on w11gl/engine/.build/images/monitor.macho, identical to installed), crash events 1001/41/6008 + this run's minidump after every hash. rebootrun.sh has TALLY, freeze capture and an end-of-session crash-event check. Loops: fzloop.sh FIRST LAST, rbfz.sh.
   - Cleaned 2026-12-06: imN2/imN4, base-ahci, base-norng, VM Windows/w11ahci, /tmp/w11d, w11dbg, w11gl one-off binaries (kept -clean, -im).
 - **NEXT: the engine freeze/livelock** (rb-fix1, also eng6/9/14, fix8, and probably pkg3's trigger): one vCPU spins inside hv_vcpu_run forever, ignores stop kicks ("did not stop for a report in 3 s, in_engine 1"), monitor `stop` then blocks (no dump possible). Seen during orderly shutdown. Host `sample` in runs/rb-fix1/sample.txt.
 - Also offered, not done: CPUID fix from netsflex fork e05b644c (leaves > cpuid_level up to 0x15 alias leaf 0xD in QEMU, so 0x15 TSC ratio is XSAVE garbage) — user hasn't answered.
@@ -38,16 +38,16 @@ metadata:
      - Hit about 1 boot in 6–10 in the imK/imL batches even with a fresh overlay, so not only on reboot.
      - First check whether it still happens with the fixed engine.
   - Also open: fix8 stuck at the logon "Welcome" spinner (no BSOD).
-- **Test setup on the Air:**
-  - `~/hvdbt-test/w11test/engrun.sh LABEL [VM]`, plus env:
-    - PROG/PROGARGS/PROGTIME (an exe from ~/w11d-tools);
+- **Test setup on the test Mac:**
+  - `$BENCH/w11test/engrun.sh LABEL [VM]`, plus env:
+    - PROG/PROGARGS/PROGTIME (an exe from $W11D_TOOLS);
     - GUESTCMD (PowerShell), NOHASH, DUMPCORRUPT, HOSTCORE;
     - any LC_HVDBT_* is passed through to QEMU.
   - VMs:
     - Windows/w11eng: the engine. QEMU_CUSTOM_BINARY = w11gl/build/qemu-system-x86_64-aesfix; drop it once the bumped port is installed.
     - Windows/w11eng2: the -im monitor build.
     - Windows/w11test: TCG.
-  - Debug tree ~/hvdbt-test/w11gl: engine .orig copies; patch scripts in ~/hvdbt-test (watch_patch, im_patch, devread_patch, aesfix_patch); `-clean` is the unpatched build.
+  - Debug tree $BENCH/w11gl: engine .orig copies; patch scripts in $BENCH (watch_patch, im_patch, devread_patch, aesfix_patch); `-clean` is the unpatched build.
   - Clean copies of all 3389 System32 DLLs are in w11test/good/.
   - Leftover disk use: runs/imN2 and imN4 (mem.elf 12.8 GB plus im.bin ~20 GB each). Delete when no longer needed.
   - Lesson: unfiltered im logging filled the disk (305 GB). Keep the 60 GB cap and disk guard.
@@ -57,9 +57,9 @@ metadata:
 **Findings so far:**
 - Headless repro with engine (LC_HVDBT=1, 4 vCPU, plain virtio-vga, user net): reboot loop every ~30–40 s (16 GB); with 8 GB it hung at the boot spinner >3 min, all 4 vCPUs at one kernel RIP (idle), ~1.2 host CPU → looks like disk I/O completions (virtio-blk MSI) not reaching Windows; INPAGE error = paging I/O failed.
 - Plain TCG on the same overlay: chkdsk ran, WinRE "Automatic Repair" (boot-failure counter), Restart → normal boot runs into user mode (RIPs 00007ff8…, all vCPUs busy) at ~8 min; screen black at that point (not yet confirmed login screen). So the install looks OK and the engine is the suspect.
-- Note the Air has 24 GB; the macOS VM brew-test takes 16 GB while running — use -m 8192 for tests.
+- Note the test Mac has 24 GB; the macOS VM brew-test takes 16 GB while running — use -m 8192 for tests.
 
-**Harness on the Air (/tmp/w11d):** `run.sh LABEL [ENV=..]` boots a throwaway overlay (run/disk.qcow2 backed by disk0, copies of efi_vars + tpm, own swtpm, VNC :78, monitor run/mon.sock, `-action reboot=shutdown,shutdown=pause` so BSODs stay on screen); `KEEP=1` reuses the overlay; env MEM=, SMP=, GPU=. `shot.sh NAME` → screendump NAME.png + vCPU RIPs. A TCG run (tcg3) may still be running there; after-chkdsk.qcow2 is a copy of the overlay. Clean up when done.
+**Harness on the test Mac (/tmp/w11d):** `run.sh LABEL [ENV=..]` boots a throwaway overlay (run/disk.qcow2 backed by disk0, copies of efi_vars + tpm, own swtpm, VNC :78, monitor run/mon.sock, `-action reboot=shutdown,shutdown=pause` so BSODs stay on screen); `KEEP=1` reuses the overlay; env MEM=, SMP=, GPU=. `shot.sh NAME` → screendump NAME.png + vCPU RIPs. A TCG run (tcg3) may still be running there; after-chkdsk.qcow2 is a copy of the overlay. Clean up when done.
 
 **2026-12-04 evening:**
 - The engine with SMP=1 still fails, so it isn't cross-CPU IPIs/MSIs. The boot runs chkdsk, then WinRE "Diagnosing your PC", then BSOD **0xC000021A** (critical user process died) at ~60 s. The tcg3 overlay was lost; after-chkdsk.qcow2 is still there.
@@ -73,7 +73,7 @@ metadata:
   - not2 and precise both hit BSOD **0xE4 WORKER_INVALID** at ~35 s.
   - The failures are intermittent, so every variant needs repeats.
   - Tally: "code frames noted by DMA" stays tiny (0–2), so the ring can't overflow in WinRE. The overflow theory is unlikely for these runs.
-- Most direct capture: `LC_HVDBT_LOG_R3_EXC=1` prints the first 16 user exceptions (rip, err, cr3, bytes). `LC_HVDBT_RAM=file` writes a sparse RAM dump on a 0xcf9/ACPI reset. ~/w11d-tools/bugcheck.py scans that dump for KiBugCheckData (stop code + params).
+- Most direct capture: `LC_HVDBT_LOG_R3_EXC=1` prints the first 16 user exceptions (rip, err, cr3, bytes). `LC_HVDBT_RAM=file` writes a sparse RAM dump on a 0xcf9/ACPI reset. $W11D_TOOLS/bugcheck.py scans that dump for KiBugCheckData (stop code + params).
 
 - More repeats: base2 crashed and not2_2 survived, so the knobs make no difference. The crash rate is about 1 in 3, always **0xE4 at ~35 s** from snap/.
 - RAM dump (dump-crash_4.elf, from `DUMP=1` in exp.sh via the monitor's dump-guest-memory): the repeated record is **0xE4(1, fffff8059b18b7c0, 1, 0)**, i.e. "a currently active worker item was queued" again, with a static work item in the nt image. On 1 vCPU that suggests re-entrancy (an interrupt or DPC delivered when masked) or a broken interlocked operation.
@@ -87,7 +87,7 @@ metadata:
   - Killed private blocks rely on WORD_DEAD poison of the entry. Suspected hole (unproven): `arm` is an interior superblock entry, or some other kill path doesn't poison or bump.
   - BUT run "nb" (SMP=1, PIC off, env verified with `ps eww`) still hit 0xE4. Overall: PIC on, 7/33 crash (~21%); PIC off, 1/28 (~4%). So the PIC amplifies the bug but isn't the only path. Likely general: some invalidation misses direct branches into translations (the PIC, and probably block links).
   - SMP=4 in WinRE: s4pic and s4base both 4/4 clean, which doesn't tell them apart. The user's original 0x7A/0xEF/hang were in the normal boot, and there's no snapshot of that stage yet.
-  - **Debug build ~/hvdbt-test/w11dbg/**
+  - **Debug build $BENCH/w11dbg/**
     - Contents: qemu-11.1.4 with the port's patches 0001-0007, file-posix, cocoa-dirty, utm-extras and hvf-ipa; engine = tag hvdbt-2026.12.04 in engine/ (originals kept as *.orig); build/ configured x86_64 only with --disable-opengl (EGL breaks otherwise).
     - Instrumentation: picdbg_patch.py adds the monitor PIC checker (HC_NOTE kind 9 → stderr `[hvdbt-picdbg]`; kinds 1 = no block, 2 = rip mismatch, 3 = target unmapped, 4 = frame has no PI_CODE).
     - Rebuild: `engine/build.sh release --library-only`, `ninja qemu-system-x86_64` in build/, then `xattr -cr` and codesign with engine/Engine.entitlements.
@@ -97,15 +97,15 @@ metadata:
   - All crashes fell between 19:02 and 22:22, and everything since ~22:40 is clean on every build. So the trigger is host conditions/timing, not the binary. That makes the PIC conclusion only suggestive (no interleaved controls).
   - A VZ VM (~9.6 GB, likely brew-test) was running and swap was 1.3 GB used. Next: load_* runs with 8× `yes` CPU hogs to bring the reproducer back.
   - load_* (8× `yes` hogs): 0/8 crashes, so plain CPU contention doesn't bring it back.
-  - 2026-12-05: brew-test was stopped on request. `vmctl stop` (ACPI) hung, and SIGTERM/SIGINT to `vmctl start` were ignored, so it was SIGKILLed; the orphan vmnet-helper was killed too. Air memory free went from 64% to 80%.
+  - 2026-12-05: brew-test was stopped on request. `vmctl stop` (ACPI) hung, and SIGTERM/SIGINT to `vmctl start` were ignored, so it was SIGKILLed; the orphan vmnet-helper was killed too. test Mac memory free went from 64% to 80%.
   - All w11d runs are headless (-display none + VNC), including every crash, so display isn't the variable. The user's real config (cocoa + virtio-vga-gl/Venus) is untested here.
   - 2026-12-05, real config (real.sh: cocoa gl=es + virtio-vga-gl Venus, 4 vCPU, 16 GB, user net, in the GUI session via launchctl asuser; realloop.sh; SNAP=, EXTRA=):
     - After a guest reboot the VM **hangs at the EFI logo**. All vCPUs report RIP 0x7b254781 (the AP join rip) at ~20% CPU.
-    - The Linux reboot test (~/hvdbt-test/rb.sh; Alpine on q35/OVMF/SMM, 4 vCPU) did 25/25 reboots fine headless. There the engine takes over in the Linux kernel, not the firmware. GUI variant: rbgui1.
+    - The Linux reboot test ($BENCH/rb.sh; Alpine on q35/OVMF/SMM, 4 vCPU) did 25/25 reboots fine headless. There the engine takes over in the Linux kernel, not the firmware. GUI variant: rbgui1.
   - snap2 = overlay after the user's Restart click (still went to WinRE). snap3 = after Windows' own disk repair.
-  - **snap3 boot with the engine → 0xC000021A on the first try.** Dump dump-snap3.elf, read with ~/w11d-tools/readva.py (walks CR3 from the QEMU notes): "Verification of a KnownDLL failed." **kernel32.dll**, status **0xC0000221 (image checksum mismatch)**. **snap3 under TCG passed smss** and reached Windows Setup's "Windows could not complete the installation". So kernel32.dll on disk is fine, and **the engine corrupts the read or the checksum**.
+  - **snap3 boot with the engine → 0xC000021A on the first try.** Dump dump-snap3.elf, read with $W11D_TOOLS/readva.py (walks CR3 from the QEMU notes): "Verification of a KnownDLL failed." **kernel32.dll**, status **0xC0000221 (image checksum mismatch)**. **snap3 under TCG passed smss** and reached Windows Setup's "Windows could not complete the installation". So kernel32.dll on disk is fine, and **the engine corrupts the read or the checksum**.
     - The user's install was never finished (crashed during Setup's specialize/OOBE stage). Their VM needs a reinstall regardless; until the fix, TCG (engine off) works but is slow.
-    - User insists on the real (GUI) config, not headless ([[feedback-keep-agreed-test-config]]). Reboot-hang work is parked until this is fixed, and the Air is reserved for Windows runs.
+    - User insists on the real (GUI) config, not headless ([[feedback-keep-agreed-test-config]]). Reboot-hang work is parked until this is fixed, and the test Mac is reserved for Windows runs.
     - **snap3 in the real config crashes 4/4 (s3g_*, 33–66 s)**: a reliable repro.
     - Death statuses so far: C0000221 (checksum), C0000020 (invalid image file), C0000006 (in-page error), and the screen showed 0xEF once. All are disk-read / image-mapping failures, so the suspect is the virtio-blk DMA data/status path seen by the engine (ordering or staleness), not miscompiled code.
     - brew-test was restarted by another session (16 GB). Memory pressure is possible, so tell the user.
@@ -113,7 +113,7 @@ metadata:
     - Next: s3nodirect ×3 (LC_HVDBT_NO_DIRECT, device-RAM direct maps), s3notso ×3 (LC_HVDBT_NO_TSO).
     - Config-level diffs (MEM 8G, SMP 1, plain virtio-vga) need the user's OK first.
     - s3nodirect: 2 crashes plus 1 silent QEMU exit (maybe memory pressure; brew-test was using 16 GB). s3notso crashed too. User: never treat TSO-off as an option (x86 on ARM needs TSO). **Knob testing is finished; next is code-level work on the core paths.**
-  - **Test VM ~/hvdbt-test/w11test** (2026-12-05):
+  - **Test VM $BENCH/w11test** (2026-12-05):
     - `w11test.sh install|run`: unattended Win11 25H2 Pro from ~/ISO, virtio-win 0.1.302, answer ISO built from unattend/autounattend.xml.
     - The answer file does LabConfig CPU bypass, BypassNRO, local admin `claude` with autologon, guest-tools + qemu-ga + OpenSSH at first logon. The password is only in w11test/README.
     - Sockets: qga.sock, mon.sock; ssh via 127.0.0.1:2222. watch.sh takes screenshots into shots/ until the guest agent answers.
@@ -124,15 +124,15 @@ metadata:
       - Created with `qemuctl create`: Haswell-noTSX, cpus=2 sockets=1 cores=2, 8 GB, Secure Boot, TPM, Venus GPU, Cocoa, vmnet shared 10.45.0.0/24, HVDBT_ENGINE false, disk0 64G.
       - Install CDs are in CUSTOM_ARGUMENTS (win11.iso symlink, virtio-win, answer.iso on ide.1-3). CUSTOM_ARGUMENTS go into the shell command unquoted.
       - Started 01:22 via `sudo -n launchctl asuser 501 sudo -n -u brad env PATH=/opt/local/bin:… qemuctl -i Windows/w11test start -g`. Non-interactive ssh needs PATH to include /opt/local/bin for qemu-img.
-      - ~/hvdbt-test/w11test/watch.sh watches the qemuctl sockets. The hand-rolled w11test.sh is superseded.
+      - $BENCH/w11test/watch.sh watches the qemuctl sockets. The hand-rolled w11test.sh is superseded.
     - **The TCG install worked end to end** (desktop at 02:56, first-logon done 03:58).
       - The black screen after first logon was the guest tools' VirtIO GPU DOD driver, which shows nothing on the virtio-vga-gl/Venus display. It's now disabled (Basic Display), and the Venus/Cocoa display shows the desktop.
       - RealTimeIsUniversal=1 is set. OpenSSH failed (needs internet), so ssh is skipped.
       - qemu-ga works through qemuctl's guest-agent.sock (`nc` doesn't wait for replies on macOS; use python).
-    - Tools in ~/w11d-tools on the Air: `qga.py SOCK [--timeout s] "powershell"` (guest-exec, prints output), `typetext.py` (sendkey typing; the Run box caps at 259 chars and needs focus first), readva.py, bugcheck.py.
-    - **Base image ~/hvdbt-test/w11test/base/** (disk0, efi_vars.fd, tpm; cp -c clones). The w11test VM is now Venus with only the virtio-win CD.
+    - Tools in $W11D_TOOLS on the test Mac: `qga.py SOCK [--timeout s] "powershell"` (guest-exec, prints output), `typetext.py` (sendkey typing; the Run box caps at 259 chars and needs focus first), readva.py, bugcheck.py.
+    - **Base image $BENCH/w11test/base/** (disk0, efi_vars.fd, tpm; cp -c clones). The w11test VM is now Venus with only the virtio-win CD.
     - TCG reference: ref/system32-dll.sha256, 3389 DLLs, 8 min under TCG.
-    - **Engine VM `Windows/w11eng`** (qemuctl create --hvdbt, same settings as w11test, vmnet 10.46.0.0/24). Run with `~/hvdbt-test/w11test/engrun.sh LABEL [VM]`:
+    - **Engine VM `Windows/w11eng`** (qemuctl create --hvdbt, same settings as w11test, vmnet 10.46.0.0/24). Run with `$BENCH/w11test/engrun.sh LABEL [VM]`:
       - It makes a fresh overlay of base/disk0, copies the base vars and TPM, starts with `qemuctl start -g`, and waits up to 15 min for the agent.
       - Then it hashes System32 DLLs, diffs them against the reference and shuts down via the agent. Results go to runs/LABEL/ (summary, mismatches, screenshots).
       - **eng1:** agent up in 35 s (TCG 106 s), hashing took 153 s. **3 DLLs had wrong hashes** (pidgenx, PinEnrollmentHelper, PktMonApi), 1 was listed but "could not find item" (SettingsHandlers_SpeechPrivacy), and 2 were missing (setupcl, SettingsHandlers_User). That's a corruption detector with no crash needed.
@@ -150,33 +150,33 @@ metadata:
       - **norng: corruption persists, even more** (6/10/7 differing lines), plus 1 freeze and 2 boot hangs. virtio-rng is ruled out.
       - **Conclusion:** guest CPU stores go through a stale guest-VA→PA translation in the engine's shadow paging (a missed invalidation on a PTE write, INVLPG, CR3/PCID switch or cross-vCPU shootdown) and land in pages reused for the file cache.
       - **The user approved the shadow-vs-guest-PT checker (2026-12-05).**
-        - ~/hvdbt-test/shchk_patch.py: every 1024th exit_check, under mon_lock, walks the running view's root0/root1 shadow tables and x86_walks each leaf. HC_NOTE kind 10 (mismatch: 1 not present, 2 other frame, 3 shadow RW vs guest RO, 4 block tail) and kind 11 (heartbeat) are printed by Engine.swift as `[hvdbt-shchk]`.
-        - Debug tree ~/hvdbt-test/w11gl: the port's base + **+gl** patches, configure --prefix=/opt/local --enable-cocoa --enable-opengl --enable-virglrenderer, engine tag 12.04 + shchk.
+        - $BENCH/shchk_patch.py: every 1024th exit_check, under mon_lock, walks the running view's root0/root1 shadow tables and x86_walks each leaf. HC_NOTE kind 10 (mismatch: 1 not present, 2 other frame, 3 shadow RW vs guest RO, 4 block tail) and kind 11 (heartbeat) are printed by Engine.swift as `[hvdbt-shchk]`.
+        - Debug tree $BENCH/w11gl: the port's base + **+gl** patches, configure --prefix=/opt/local --enable-cocoa --enable-opengl --enable-virglrenderer, engine tag 12.04 + shchk.
         - Plan: point w11eng's QEMU_CUSTOM_BINARY at w11gl/build/qemu-system-x86_64 and run engrun.sh.
         - **shchk1–3:** ~170k scans per vCPU, 3.6 G leaf checks, **0 mismatches**, while corruption still happened (8 and 5 lines). The shadow tables are always right, so the stale translation is elsewhere.
         - The corruption offsets fit XMM6+ at 0x100 of a 64-aligned area (0x600/0xc00/0xe80), 112/128 bytes = XMM6–12/13: Windows' context switch saving non-volatile XMM to the kernel stack with movaps (translated stores through the HW MMU).
         - FXSAVE/XSAVE: decode OP_FXSAVE (sub = xsave), the monitor's do_fx in x87.c writes via fp_area_write (fresh walk). There are no XSAVE fallbacks in the tally. The glue tlb_flush()es TCG's TLB at every hand-back (hvdbt_get_state).
         - All shadow PTEs are PTE_NG. ASID = view index + 1.
-        - Experiment: ~/hvdbt-test/tlbi_patch.py adds tlbi_all() after every zap_entry and on view_activate_core → binary w11gl/build/qemu-system-x86_64-tlbi (…-shchk keeps the checker). Name variants qemu-system-* or engrun's pgrep misses them.
+        - Experiment: $BENCH/tlbi_patch.py adds tlbi_all() after every zap_entry and on view_activate_core → binary w11gl/build/qemu-system-x86_64-tlbi (…-shchk keeps the checker). Name variants qemu-system-* or engrun's pgrep misses them.
         - **tlbiB1–4: corruption persists** (3 of 4 corrupt, 1 froze), so a stale HW TLB from a zap or view switch is ruled out.
         - Remaining theory: the engine executes a store Windows didn't intend (stale RSP or context after an interrupt or switch, a re-executed block, or deferred vector stores via the YMM cache or T2 spill).
         - Upstream nfzerox main == our fork 17b07cb8 (nothing newer). It already includes bff38018 (recycled-table sharing fix).
-        - **xmmtag** (user OK'd mingw; x86_64-w64-mingw32-gcc 16.2 installed via MacPorts on the Air): ~/w11d-tools/xmmtag.c → xmmtag.exe.
+        - **xmmtag** (user OK'd mingw; x86_64-w64-mingw32-gcc 16.2 installed via MacPorts on the test Mac): $W11D_TOOLS/xmmtag.c → xmmtag.exe.
           - Tagger threads keep XMM6–15 = {"XMTG", thread, reg, check, counter} through SwitchToThread, Sleep(0), file reads and 64 MB alloc/free churn. Reader threads scan every System32 DLL read for tags ("HIT …" lines).
           - qga_put.py uploads files via guest-file-write. Run it with `XMMTAG=secs engrun.sh`.
           - w11eng is back on the installed qemu-hvdbt (no QEMU_CUSTOM_BINARY).
           - **xt1–3: 0 tag hits** while xt2/xt3 still corrupted DLLs, so the stray bytes are NOT saved user XMM registers.
         - New theory: System32 DLLs are WOF/CompactOS-compressed, and SIMD decompression into the file cache gets one ~128-byte output chunk wrong when a vector register is lost across an interrupt or switch (an engine save/restore bug). That fits stable-in-cache, random file per boot, and TCG clean.
-        - ~/w11d-tools/ymmcheck.c: N threads load YMM0–15 (XMM if no AVX) with tags, spin, and verify; reports "BAD … ymmN bytes". engrun.sh now takes PROG=name PROGARGS PROGTIME (generic) and records `compact /q` for mismatched files.
+        - $W11D_TOOLS/ymmcheck.c: N threads load YMM0–15 (XMM if no AVX) with tags, spin, and verify; reports "BAD … ymmN bytes". engrun.sh now takes PROG=name PROGARGS PROGTIME (generic) and records `compact /q` for mismatched files.
         - **ym1–2: about 1M rounds each with 0 bad** (YMM state survives), and the corrupted files (dbgeng, dot3svc) are **not compressed**. Both theories are out.
         - Next: a late device DMA into recycled memory (high-entropy 112–128 B fits encrypted packets). w11eng edited to `--network none`; runs nonet1–3. Re-add vmnet with `qemuctl edit --network mode=shared,subnet=10.46.0.0/24` afterwards.
         - **nonet: 1 of 3 still corrupt**, so it's not virtio-net (maybe fewer hits).
           - The same file in eng13 vs nonet3 was hit at a different offset with different bytes (48 B at 0x43f80).
           - Corrupt 16-B chunks appear nowhere in the good files, and none are zeros. Blocks are 48/112/128 B, 16-aligned, high entropy, which looks like AES-CTR RNG output (CNG).
         - Unifying theory: kernel code writes RNG output through a WRONG POINTER (GPR or flags corrupted around interrupts; fast/lazy flags, DF). It lands in mapped cache pages (silent) or pool (BSODs).
-        - ~/w11d-tools/gprcheck.c: tags RBX/RSI/RDI/RBP/R8–R15 + RFLAGS(CF PF SF DF OF), spins with LOOP, verifies.
+        - $W11D_TOOLS/gprcheck.c: tags RBX/RSI/RDI/RBP/R8–R15 + RFLAGS(CF PF SF DF OF), spins with LOOP, verifies.
         - **gpr1–2: about 390k rounds each, 0 bad** (GPRs and flags survive). Hyper-V enlightenments aren't in use (no tally section).
-        - **The user approved the write watch (2026-12-05).** ~/hvdbt-test/watch_patch.py ENGINE_DIR:
+        - **The user approved the write watch (2026-12-05).** $BENCH/watch_patch.py ENGINE_DIR:
           - Adds PI_WATCH=64. The api_atomics note_write watches RAM frames for DMA notes ≤ 2 MB (the glue notes all RAM on TCG returns).
           - note_apply write_protect_frame()s them, and shadow fills treat WATCH like CODE|PT.
           - handle_data_abort → watch_hit() clears the flag and rings a record if the page offset isn't 0 and the store doesn't reach the page end. exit_check → watch_report() sends HC_NOTE 12/13, printed as `[hvdbt-watch]`.
@@ -187,7 +187,7 @@ metadata:
         - **KEY PATTERN: every corrupt block starts on a 128-byte boundary and stays within one 128 B line** (watch3 0x100/48, watch4 0xe80/32 and 0x900/96, earlier 0x700/128, 0xf80/112, 0xd00/112, 0xf80/48). That's the M-series cache line: a memory-system coherence problem.
           - MAIR_EL1 = 0xFF and all shadow PTEs use AttrIndx 0 (cacheable), so it's not attributes.
           - The engine uses hv_vm_config_set_ipa_granule(HV_IPA_GRANULE_16KB) on macOS 26+.
-          - The Air is under heavy memory pressure (swap 7/8 GB, ~10 GB in the compressor; brew-test is running again from another session).
+          - The test Mac is under heavy memory pressure (swap 7/8 GB, ~10 GB in the compressor; brew-test is running again from another session).
         - `-overcommit mem-lock=on` doesn't work: macOS has no mlockall ("Function not implemented"), so it was removed again. vm.user_wire_limit is about 18.2 GB.
         - Instead: binary w11gl/build/qemu-system-x86_64-mlock, the original engine + mlock(ram) + mlock(priv 2 GB) in Engine.init, logged as `[hvdbt-mlock]`. w11eng QEMU_CUSTOM_BINARY points at it (still set!).
         - **mlock1–4: mlock returned 0, yet mlock2 corrupted and mlock3 froze.** Paging/compression is ruled out.
@@ -199,8 +199,8 @@ metadata:
           - AHCI: base-ahci = w11test disk with storahci Start=0 and no StartOverride. VM Windows/w11ahci (8 GB, --hvdbt, vmnet 10.47) has DISKS: [] and CUSTOM_ARGUMENTS `-drive if=none,id=sata0,file=…/disk0` + `-device ide-hd,bus=ide.1,drive=sata0,bootindex=0`. Runs `BASE=…/base-ahci engrun.sh ahciN Windows/w11ahci` (ahci1–4), in parallel with mem3g.
         - **Results:** mem3g corrupt 1/4 plus a freeze, so >4 GB is ruled out. **AHCI is MUCH worse** (PowerShell's .NET assemblies corrupt, "file or directory is corrupted", hangs). The bug follows QEMU→guest DMA data consumed under the engine.
         - **Linux stress test (user approved).** The user never said Linux passed: my old note was only a sha256 bench in memory, never disk reads, so don't attribute it to them.
-          - ~/hvdbt-test/linuxtest: data.raw is a 2 GB patgen image (each 16 B unit = offset, offset*golden^0xC0FFEE). patcheck.py runs 4 parallel page-cache readers plus memory churn and drop_caches every 20 s, printing `BAD … off line_off len`. lrun.py drives the serial console (answers first-boot prompts, root/debian).
-          - lengrun.sh LABEL [secs] [VM] uses qemuctl VM `Linux/deb-eng` (--hvdbt, 2 cores, 4 GB, Venus, vmnet 10.48; root = overlay of ~/hvdbt-test/debian13.qcow2; CUSTOM_ARGUMENTS add data.raw read-only as virtio-blk /dev/vdb and a serial socket).
+          - $BENCH/linuxtest: data.raw is a 2 GB patgen image (each 16 B unit = offset, offset*golden^0xC0FFEE). patcheck.py runs 4 parallel page-cache readers plus memory churn and drop_caches every 20 s, printing `BAD … off line_off len`. lrun.py drives the serial console (answers first-boot prompts, root/debian).
+          - lengrun.sh LABEL [secs] [VM] uses qemuctl VM `Linux/deb-eng` (--hvdbt, 2 cores, 4 GB, Venus, vmnet 10.48; root = overlay of $BENCH/debian13.qcow2; CUSTOM_ARGUMENTS add data.raw read-only as virtio-blk /dev/vdb and a serial socket).
         - **Linux lin1–4 (5 + 3×10 min, virtio-blk): 0 bad units.**
         - **Windows nocache1–4: 4/4 corrupt**, so the host copy path is irrelevant. w11eng now has DISKS: [] + CUSTOM virtio-blk cache=none on V/disk0, 8 GB.
         - Next: Linux with the data disk on AHCI (deb-eng CUSTOM `-device ide-hd,bus=ide.1,drive=data`; lrun.py honours DEV=, /dev/sda).
@@ -208,7 +208,7 @@ metadata:
           - **linahciB1–3: 3×10 min (30 passes each) on AHCI, 0 bad units, no ATA errors.** Linux is clean on both controllers, so the trigger is Windows-specific guest behaviour.
         - **Origin search (user approved).** engrun.sh DUMPCORRUPT=1 dumps guest RAM (mem.elf, about 8.5 GB) when 1–40 hash lines differ.
           - w11test/dumploop.sh runs dump1..6 until two dumps exist. w11eng is back to standard DISKS [disk0] with no CUSTOM_ARGUMENTS.
-          - ~/w11d-tools/memsearch.py DUMP BAD GOOD reports the corrupt blocks, the GPAs where the bad 16-B units and the good bytes occur, and the context around each.
+          - $W11D_TOOLS/memsearch.py DUMP BAD GOOD reports the corrupt blocks, the GPAs where the bad 16-B units and the good bytes occur, and the context around each.
           - Good copies still need fetching from w11test under TCG (good/ only has pidgenx, odbcint, SystemSettingsThresholdAdminFlowUI).
           - The old /tmp/w11d dumps were deleted (164 GB free).
         - **dump1 (msdtclog) and dump2 (mispace, PinEnrollmentHelper, pku2u):** clean copies were fetched to good/ via TCG and matched the reference.
@@ -216,7 +216,7 @@ metadata:
           - Blocks: 0x800/112, 0x180/96, 0x480/64, 0x900/112, 0x80/32, all 128-B-line-aligned.
         - **Host-side capture (user approved):** engrun.sh HOSTCORE=1 (with DUMPCORRUPT=1) on corruption:
           - monitor `stop`; `sudo vmmap -wide pid` → vmmap.txt; dump-guest-memory; `sudo lldb -p pid --batch -o "process save-core --style full qemu.core"`; `cont`.
-          - ~/w11d-tools/coresearch.py CORE VMMAP BAD GOOD maps Mach-O LC_SEGMENT_64 to va and names the vmmap region of each hit.
+          - $W11D_TOOLS/coresearch.py CORE VMMAP BAD GOOD maps Mach-O LC_SEGMENT_64 to va and names the vmmap region of each hit.
           - Runs core1..5 until one core exists.
         - **core1 (26.9 GB process core + mem.elf; mispace/odbcint/odbctrac):** each bad unit occurs exactly ONCE in the whole QEMU process, at guest RAM itself (host va = 0x7000000000 + GPA, e.g. odbcint block GPA 0x246938f00 ↔ va 0x7246938f00).
           - Not in the engine priv region, heap, device or Metal buffers. The bytes come from below the process (host memory system / HVF stage-2 / stale physical content), or were transient.
@@ -256,7 +256,7 @@ metadata:
         - **The user asked to "log everything".** im_patch.py now writes a binary log to $LC_HVDBT_IMLOG (engrun passes it through qemuctl's env as $R/im.bin).
           - Records are {u8 type, u8 phase, u16 line, u32 frame, u64 mach ticks}, plus 128 B for type 1. Type 1 = line change (phase 1 pre-arm, 2 post-arm), 2 = note per frame, 3 = bulk (> 2 MB) note (frame field = MB).
           - No filter, no cap, no hold.
-          - ~/w11d-tools/imsearch.py IM BAD GOOD finds records holding bad units and prints the frame's notes and nearby bulks.
+          - $W11D_TOOLS/imsearch.py IM BAD GOOD finds records holding bad units and prints the frame's notes and nearby bulks.
           - w11test/imloop.sh PREFIX N runs on w11eng2 with an auto-search. The core1/dump2 big files were deleted.
         - **imG1–6 (logs ~1 GB, ~650k noted frames, 11 bulk notes each): 0 hits in 5 corrupted-file instances.** The bad bytes never appear as a change after a note.
           - Either they were present at note time (the DMA delivered them, or leftovers in a partly written page), or the page stopped being tracked first.
@@ -275,7 +275,7 @@ metadata:
           - devread_patch.py (QEMU system/physmem.c, .orig kept) makes address_space_unmap(!is_write) call the weak engine_im_devread → type 5 record + 4096 B per page.
           - Type 4 first-store records (rip, va, gpa, info) via watch_hit → engine_im_watch; the watch_patch offset filter and 20000 cap were removed.
           - imsearch prints "BAD UNIT IN A DEVICE READ" plus the frame history. Runs imK1–6 → w11test/im11.out.
-          - **First imK1 attempt FILLED THE AIR'S DISK:**
+          - **First imK1 attempt FILLED THE TEST MAC'S DISK:**
             - The boot hung at "Start boot option" (the parked reboot hang). Unfiltered device reads (GPU/firmware) wrote a 305 GB im.bin.
             - The hard stop failed on the full disk, so the VM lived on and imK2–6 never started. Deleted.
           - Fix:
@@ -289,7 +289,7 @@ metadata:
           - imL1–6 → im12.out: boots fine, logs 16–18 GB each.
         - Most corrupted DLLs have no clean copy in good/.
           - Plan: qemu-img convert base/disk0 (qcow2) to raw, `hdiutil attach` read-only, macOS mounts the NTFS. Gives clean copies of every DLL.
-          - Do it after a batch (keep the Air for the runs).
+          - Do it after a batch (keep the test Mac for the runs).
           - DONE 2026-12-06: `qemu-img convert` to raw took 26 s, then `hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage` and `diskutil mount readOnly` (native NTFS read-only).
             - All 3389 System32 DLLs were verified against ref and copied to w11test/good/. Raw image removed.
         - **imL6 FALSIFIES the stale-bounce-buffer theory.**
@@ -303,7 +303,7 @@ metadata:
           - imsearch prints COPY DEST lines with the line history. Runs imM1–6 → im13.out.
         - **imM3 (XamlHost, file 0x7900):** dest 0x1f9c2b000 was registered at 77.0 s holding the GOOD line (src 0x1667ab000 noted 218 ms before), and the line NEVER changed afterwards, yet the hash read BAD.
           - The other 3 corrupted files had no dest registered, so the bad copy lives in a page the detector misses.
-          - Next: imN1–4 with DUMPCORRUPT=1 (→ im14.out). memsearch the dump for the bad block's gpa, then `~/w11d-tools/imframe.py IM GPA [LINEHEX]` for that frame's full history.
+          - Next: imN1–4 with DUMPCORRUPT=1 (→ im14.out). memsearch the dump for the bad block's gpa, then `$W11D_TOOLS/imframe.py IM GPA [LINEHEX]` for that frame's full history.
 - **ROOT CAUSE FOUND (2026-12-06).**
   - The trail:
     - The imN2/imN4 dumps put the bad blocks in cache pages 0x2548a2000 and 0x1a4ae9000.
@@ -311,10 +311,10 @@ metadata:
     - It is an 8-way in-place XTS-style AES decrypt (xmm4–11, round key in xmm0), 128 B per iteration.
     - Not BitLocker (FullyDecrypted) and not pagefile encryption (EncryptPagingFile=0). Which component calls it is unknown (memory compression/SysMain store?).
   - **Bug:** emit_sse.c, the case 0xDC–0xDF register-key path, DEFERS the round-key xor (tr_aes_mask/tr_aes_key), folding it into the next AESD. That is translation-time state only, so an exit between x86 insns loses the xor. The first k blocks of the 8 come out wrong: exactly the corruption signature.
-  - **Reproducer:** ~/w11d-tools/aescheck.c/.exe (`aescheck SECONDS [THREADS]`, the cng loop in inline asm).
+  - **Reproducer:** $W11D_TOOLS/aescheck.c/.exe (`aescheck SECONDS [THREADS]`, the cng loop in inline asm).
     - Unpatched: 131,930 bad blocks in 150 s (aes1).
     - LC_HVDBT_NO_T2=1 still fails (aes2), so this is Tier-1.
-  - **Fix:** ~/hvdbt-test/aesfix_patch.py (emit the eor immediately and never defer). aes3-fix: 0 bad in 17.1M iterations, and no slower.
+  - **Fix:** $BENCH/aesfix_patch.py (emit the eor immediately and never defer). aes3-fix: 0 bad in 17.1M iterations, and no slower.
     - Binary w11gl/build/qemu-system-x86_64-aesfix; w11eng's QEMU_CUSTOM_BINARY now points at it (was -g4k, then -clean).
     - emit_sse.c.orig kept; physmem.c restored from .orig.
     - **fix1–7: 0 differing lines each** (before the fix ~2/3 of boots corrupted).

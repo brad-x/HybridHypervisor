@@ -20,7 +20,7 @@ metadata:
 
 **Test plan, offered, not run:**
 1. Build a w11gl debug binary with the fix.
-2. Rerun `NOHASH=1 PROG=cpuid15 PROGTIME=10 engrun.sh LABEL`. The probe is `~/w11d-tools/cpuid15.c/.exe`; it prints leaves 0, 0xD, 0xE–0x15, the measured TSC rate and QPF.
+2. Rerun `NOHASH=1 PROG=cpuid15 PROGTIME=10 engrun.sh LABEL`. The probe is `$W11D_TOOLS/cpuid15.c/.exe`; it prints leaves 0, 0xD, 0xE–0x15, the measured TSC rate and QPF.
 3. If QPF changes to 10 MHz (TSC-based QPC), make a qemu-hvdbt patch 0006 PR (port and formula revisions) and measure QPC call cost before and after.
 4. If it doesn't change, the fix is still correct but cosmetic.
 
