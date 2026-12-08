@@ -58,7 +58,11 @@ How to read the summary:
 
 - **Reset hang (fixed 2026-12-06, qemu-hvdbt patch 0006 rev 12+):** after a guest reset, firmware stall report with cr3 `0x7bc01000`, `apic: … tpr 0xf0 … lvt-timer 0x20020 … timer pending` and IRR word 1 = `00000001` (vector 0x20). The engine's TPR/ISR survived the reset and masked the firmware's timer. Reproduce with `CRASH=1 rebootrun.sh`. Orderly reboots never hit it.
 - **Engine freeze (open):** "vCPU N: no progress, and it did not stop for a report in 3 s. in_engine 1"; the host sample shows that vCPU's thread in `hv_vcpu_run` the whole time. Seen once in ~70 boots/reboots (during a shutdown). Read `freeze-sym.txt`: the kick pc is either a monitor function or translated code.
-- **Spontaneous bugcheck (open):** about 1 boot in 40 since the AES fix; stop code not captured yet.
+- **Spontaneous bugcheck (open, HybridHypervisor #7):** about 1 boot in 40 since the AES fix; stop code not captured yet. engrun keeps the overlay as `runs/LABEL/disk0.qcow2` after a hard stop, so the minidump and event log survive (Automatic Repair runs never let the agent fetch them).
+- **Stale translated code (fixed 2026-12-07, HybridHypervisor #5, engine hvdbt-2026.12.07):** "re-fetching translated code after a stale Unknown instruction" then "monitor fault: esr 0x2000000", or a triple fault, right after a `[hvdbt-ring-evict]` or `[hvdbt-flush]` line. The monitor filled hash tables of views the host never translated in, and flushes skipped them. Was about 1 boot in 6.
+- **EOI hang (open, #6):** one vCPU halted with vector 0x2f in ISR and IRR (sometimes 0x1f too), others idle or spinning in `KiInitiateGenericCallDpc`; the guest clock and UI freeze. The watchdog can stay silent when the other vCPUs keep taking timer interrupts. Check `info lapic` on every vCPU, or the guest clock (below).
+- **Lost reboot (open, 2026-12-08, user's VM):** Windows' restart never resets the machine. All vCPUs have IF clear; two halted at `HalpPowerWriteResetCommand+0x122` (wrote the reset register, 0xCF9 on q35), one in `HalpNmiReboot`, one in a PM-timer delay loop. No new "engine takes over" line in the VM's start.log after the last boot. The screen still shows the TianoCore logo from boot. Next step: `TALLY=1 rebootrun.sh` (the tally logs 0xCF9 writes) to see whether the write reaches QEMU.
+- **NTFS log-full checkpoint deadlock (2026-12-07, user's VM, during the 26H2 update):** 89 threads waiting on one unsignalled event in the C: volume's VCB; TiWorker held an NTFS ERESOURCE inside `NtfsCheckpointForLogFileFull` while System thread 3420 (`NtfsCheckpointVolume` → `LfsFlushToLsnPriv`) waited for it exclusively. Disk and virtio queues idle. Unclear whether Windows or the engine is at fault; if it recurs, rerun the update under plain TCG.
 
 ## Monitor symbols
 
@@ -76,6 +80,27 @@ How to read the summary:
   - `coresearch.py` does the same in a QEMU host core.
   - `bugcheck.py` decodes a BSOD.
 - To name the module at a kernel RIP, walk back page by page with readva to the `MZ` header and read the PE export name.
+- `findmod.py DUMP VA…` does that walk and prints the image base, the RVA and the CodeView record (`ntkrnlmp.pdb GUIDAGE`). It needs `readva_lib.py` (readva.py without its main part). Fetch the PDB with `curl -A "Microsoft-Symbol-Server/10.0.0.0" https://msdl.microsoft.com/download/symbols/NAME/GUIDAGE/NAME`, then name RVAs from `llvm-pdbutil-mp-22 dump --section-headers` plus `--publics` (on Excelsior; section VA + offset).
+- Volatility 3 in a venv on the Air (`~/hvdbt-test/vol/venv/bin/vol -f mem.elf …`) reads QEMU ELF dumps and fetches symbols itself (`windows.pslist`, `windows.modules`, `windows.bigpools`). Our plugins are in `~/hvdbt-test/vol/volplug/waits.py` (`-p volplug`):
+  - `waits.Waits [--pid …]`: every thread's state, wait reason, minutes since it last ran (ticks from KUSER_SHARED_DATA at 0xFFFFF78000000320, 64 Hz), and the type, address and SignalState of the object it waits on;
+  - `waits.Stacks [--pid …]`: kernel-stack scan of waiting threads, naming qwords that point into modules (compare the low 48 bits: Volatility returns module bases without the top 16 bits);
+  - `waits.Locks`: `!locks`, the ERESOURCEs on `ExpSystemResourcesList` with waiters and their owner PID/TID.
+  To find what a waited-on object belongs to, look up its page in `windows.bigpools` (a `Devi` allocation is a device object; its DriverObject is at +8 of the DEVICE_OBJECT, which starts at +0x30).
+
+## Looking into the user's own VM (`~/.vmctl/Windows/Windows-11`)
+
+Read-only, through its sockets in the VM directory; never `stop`/`cont` it without asking (`dump-guest-memory` pauses it for ~2 min, 16 GB RAM → 21 GB ELF):
+- Screen: `screendump` is black with virtio-vga-gl. Capture the QEMU window instead: `~/glstack-test/tools/winid qemu` → `screencapture -x -o -l ID`.
+- Guest clock and build from KUSER_SHARED_DATA, on a vCPU that maps it (`cpu 0` first): `x /1gx 0xfffff78000000008` (interrupt time, 100 ns since boot), `0x…14` (system time, UTC FILETIME), `0x…320` (tick count), `x /1wx 0xfffff78000000260` (build number). Interrupt time not advancing = frozen guest; going backwards = it rebooted.
+- Disk: `info blockstats` (`idle_time_ns` of disk0); `info virtio-queue-status /machine/peripheral-anon/device[10]/virtio-backend N` against the guest's avail ring (`xp /1hx` at avail+2) and `used_event` (avail + 4 + 2×num) shows lost kicks or unconsumed completions.
+- Network: `netstat -ib` byte counters of `bridge100` twice.
+- A click through QMP (`qmp.sock`, usb-tablet): `input-send-event` with `abs` x/y scaled to 0–32767 over the window's content area, then `btn` down/up. Ask before clicking anything in the user's VM.
+- The guest agent isn't installed there, so `qga.py` hangs: use the monitor.
+- Evidence folders so far: `~/hvdbt-test/freeze-2026-12-07-w11-eoi`, `freeze-2026-12-07-w11-update` (NTFS deadlock: mem.elf, stacks-all.txt, waits-all.txt, locks.txt), `freeze-2026-12-08-w11-fwhang` (lost reboot: hang-regs.txt, hang-sample.txt).
+
+## Fault capture build
+
+`~/hvdbt-test/forensic_patch.py ENGINE_DIR` adds `tr_fault_forensics()`: at a monitor fault it prints `[fz]` lines to start.out (the branch before x30, the blocks at pc and x30, every u64 in the private region within [pc−512, pc+4] by region, every b/bl aimed there, block-index and HostBlock entries). It found the stale-hash bug in one capture. Builds keep their scripts: `-fz` (forensics), `-fx` (+ view fix), `-t910` (+ TSC and CPUID fixes).
 
 ## Integrity monitor (debug build)
 
