@@ -13,6 +13,7 @@
 //   4. Publication verifies epoch, !hb->dead, and raw guest byte snapshot under t2_pub_lock (< 5 us).
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5815,7 +5816,7 @@ static void *t2_worker_main(void *arg) {
     const int batch_max = t2_old_promo ? 4 : 16;
     u32 last_wake_gen = 0;
     T2SampleCursor cursor = {0};
-
+    u64 last_ic_scan_ms = 0;
     for (;;) {
         bool stopping = __atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE);
         bool has_prio_now = __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) != 0;
@@ -5877,6 +5878,13 @@ static void *t2_worker_main(void *arg) {
             }
         }
         bool has_pic = !stopping && (__atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) != 0);
+        if (has_pic) { // a pass looks at every registered loop, and a target a few ms late costs nothing
+            u64 ms = t2_now_ms();
+            if (ms - last_ic_scan_ms < 2U)
+                has_pic = false;
+            else
+                last_ic_scan_ms = ms;
+        }
         if (!has_prio_now && !any_samples && !has_pic) {
             if (!woke_by_signal)
                 poll_us = (poll_us < max_us / 2U) ? (poll_us * 2U) : max_us;
@@ -5892,10 +5900,18 @@ static void *t2_worker_main(void *arg) {
             bool young_ic = false;
             for (u32 b = 0; b < T2_BUCKETS && batch_n < batch_max; b++) {
                 T2LoopDesc *arr = t2_buckets[b];
-                u32 cnt = t2_bucket_cnt[b];
                 if (!arr)
                     continue;
-                for (u32 i = 0; i < cnt && batch_n < batch_max; i++) {
+                for (u32 i = 0; i < t2_bucket_cnt[b] && batch_n < batch_max; i++) {
+                    // Every vCPU takes this lock to register a loop: let them in between chunks. The array may move meanwhile,
+                    // which only makes this pass miss a loop or see one twice.
+                    if (i && !(i & 63)) {
+                        pthread_mutex_unlock(&t2_meta_lock);
+                        sched_yield();
+                        pthread_mutex_lock(&t2_meta_lock);
+                        if (i >= t2_bucket_cnt[b])
+                            break;
+                    }
                     T2LoopDesc *ld = &arr[i];
                     if (ld->state != T2_IDLE || !ld->has_pending_ic)
                         continue;
