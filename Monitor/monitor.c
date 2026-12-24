@@ -1739,6 +1739,18 @@ static inline void fex_l1_sync_view(u32 view_idx, u32 cpl) {
     }
 }
 
+// TTBR0 carries the ASID and TTBR1 the kernel half, and two writes can't change both at once. In between, a speculative walk
+// would cache the old view's kernel half under the new ASID (or the reverse), where no invalidation of either view finds it.
+// So the change goes through ASID 0, which no view ever runs.
+static inline void view_load_ttbrs(const View *v) {
+    WSR(ttbr0_el1, v->ttbr0 & ~(0xFFFFULL << 48));
+    __asm__ volatile("isb");
+    WSR(ttbr1_el1, v->ttbr1);
+    __asm__ volatile("isb");
+    WSR(ttbr0_el1, v->ttbr0);
+    __asm__ volatile("isb");
+}
+
 static void view_activate_core(View *v) {
     View *old = view_current();
     if (old == v)
@@ -1763,9 +1775,7 @@ static void view_activate_core(View *v) {
     u32 vi = (u32)(v - views);
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
-    WSR(ttbr0_el1, v->ttbr0);
-    WSR(ttbr1_el1, v->ttbr1);
-    __asm__ volatile("isb");
+    view_load_ttbrs(v);
 }
 
 // A cached CPL change leaves both views pinned and needs no shared lock.
@@ -8129,9 +8139,7 @@ void mon_init(void) {
     c->rs_top = view_rs_top(c->view);
     c->x[R_HASH] = v->hash_va;
     c->x[R_CTX] = (u64)c;
-    WSR(ttbr0_el1, v->ttbr0);
-    WSR(ttbr1_el1, v->ttbr1);
-    __asm__ volatile("isb");
+    view_load_ttbrs(v);
     mxcsr_apply(c->hybrid ? c->resume_mxcsr : 0x1F80);
     if (!cpu_index()) {
         // Measure the FPCR and ISA extensions Hypervisor actually exposes, not the host model.
