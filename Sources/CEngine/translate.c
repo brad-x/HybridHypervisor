@@ -2010,7 +2010,7 @@ static void add_fwd(u32 *site, int target_idx, int form) {
         fwd_fix[fwd_count++] = (FwdFix){site, target_idx, form};
 }
 
-static void emit_monitor_op(const Insn *in);
+static void emit_monitor_op(const Insn *in, int live_after);
 
 static void emit_control(const Insn *in, int idx, int live_after) {
     switch (in->op) {
@@ -5879,7 +5879,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                                     ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
                                     u32 *same = tr_cc;
                                     cbz(0, 1, S0, 0);
-                                    emit_monitor_op(in);
+                                    emit_monitor_op(in, live_after[i]);
                                     *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
                                     ext_ymm_cache_reset();
                                     sse_mmx_cache_reset();
@@ -5889,7 +5889,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                                 }
                             }
                         }
-                        emit_monitor_op(in);
+                        emit_monitor_op(in, live_after[i]);
                         ext_ymm_cache_reset();
                         sse_mmx_cache_reset();
                         tr_ad_page = ~0ULL;
@@ -5911,7 +5911,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                     case OP_FAR:
                     case OP_FXSAVE:
                     case OP_FXRSTOR:
-                        emit_monitor_op(in);
+                        emit_monitor_op(in, live_after[i]);
                         ext_ymm_cache_reset();
                         sse_mmx_cache_reset();
                         tr_ad_page = ~0ULL;
@@ -8366,7 +8366,7 @@ retry_rekey:
                                     ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
                                     u32 *same = tr_cc;
                                     cbz(0, 1, S0, 0);
-                                    emit_monitor_op(in);
+                                    emit_monitor_op(in, live_after[i]);
                                     *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
                                     ext_ymm_cache_reset();
                                     sse_mmx_cache_reset();
@@ -8376,7 +8376,7 @@ retry_rekey:
                                 }
                             }
                         }
-                        emit_monitor_op(in);
+                        emit_monitor_op(in, live_after[i]);
                         ext_ymm_cache_reset();
                         sse_mmx_cache_reset();
                         tr_ad_page = ~0ULL;
@@ -8398,7 +8398,7 @@ retry_rekey:
                     case OP_FAR:
                     case OP_FXSAVE:
                     case OP_FXRSTOR:
-                        emit_monitor_op(in);
+                        emit_monitor_op(in, live_after[i]);
                         ext_ymm_cache_reset();
                         sse_mmx_cache_reset();
                         tr_ad_page = ~0ULL;
@@ -8810,7 +8810,7 @@ retry_rekey:
 }
 
 // Privileged and rare instructions run in the monitor. Views are per CPL, so CPL-3 code simply takes #GP where it must.
-static void emit_monitor_op(const Insn *in) {
+static void emit_monitor_op(const Insn *in, int live_after) {
     if ((in->op == OP_SWAPGS && tr_compat) || (in->op == OP_MOV_DR && (in->reg >= 8 || in->lock))) {
         svc(SVC_UD);
         return;
@@ -9116,8 +9116,13 @@ static void emit_monitor_op(const Insn *in) {
         }
         case OP_LTR: {
             int mode = in->sub; // 0 ltr, 1 str, 2 lldt, 3 sldt, 4 verr, 5 verw, 6 lsl
-            if (tr_hybrid && (mode == 4 || mode == 5)) {
-                emit_stop(in->rip, "verr, verw");
+            if (mode == 4 || mode == 5) { // Linux runs verw at every return to user space, for MDS, and never looks at ZF
+                if (in->rm_reg)
+                    mov_reg(1, S0, in->rm);
+                else
+                    ldst(1, 2, S0, addr_prepare(in, 2)); // the load can fault, so it stays either way
+                if (live_after & F_Z)
+                    svc(mode == 4 ? SVC_VERR : SVC_VERW);
                 break;
             }
             if (mode == 6) {
@@ -9133,7 +9138,7 @@ static void emit_monitor_op(const Insn *in) {
                 break;
             }
             bool read = mode == 1 || mode == 3;
-            int svcn = mode == 0 ? SVC_LTR : mode == 1 ? SVC_STR : mode == 2 ? SVC_LLDT : mode == 3 ? SVC_SLDT : mode == 4 ? SVC_VERR : SVC_VERW;
+            int svcn = mode == 0 ? SVC_LTR : mode == 1 ? SVC_STR : mode == 2 ? SVC_LLDT : SVC_SLDT;
             if (read) {
                 svc(svcn);
                 if (in->rm_reg)
