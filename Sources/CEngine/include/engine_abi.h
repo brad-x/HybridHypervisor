@@ -595,6 +595,7 @@ typedef struct {
     uint64_t pmtmr_fast_expire_ns;
     uint64_t pmtmr_fast_floor_tick;
     // Architectural vulnerability immunity & speculation control MSRs (EL1 fast path, 0 TCG fallback). Append-only.
+    uint64_t tsc_aux;                // IA32_TSC_AUX, for rdtscp
     uint64_t msr_arch_capabilities;
     uint64_t msr_spec_ctrl;
     // Tier-2 x87 cross-backedge residency saved guest FPSR (restored on exit stubs & t2_sync_on_trap). Append-only.

@@ -182,7 +182,7 @@ public func engine_unmap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt
 public func engine_mark_device(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.markDevice(gpa: gpa, bytes: bytes) }
 
 @_cdecl("engine_note_write")
-public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.noteWrite(gpa: gpa, bytes: bytes) }
+public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) -> Bool { handle(h).engine.noteWrite(gpa: gpa, bytes: bytes) }
 
 @_cdecl("engine_set_irq_line")
 public func engine_set_irq_line(_ h: OpaquePointer, _ level: Bool) { engine_ctx_set_irq_line(handle(h).engine.ctx, level) }
@@ -531,3 +531,6 @@ extension Engine {
         c.pointee.rflags_sys = (r & ~0xCD5) | 2
     }
 }
+
+@_cdecl("engine_set_tsc_aux")
+public func engine_set_tsc_aux(_ h: OpaquePointer, _ tscAux: UInt32) { handle(h).engine.ctx.pointee.tsc_aux = UInt64(tscAux) }

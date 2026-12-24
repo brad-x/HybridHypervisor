@@ -32,19 +32,24 @@ bool engine_ctx_has_fast_ipi(void *ctx) {
     return false;
 }
 
-// Puts each frame of a written range that holds code or page tables on the monitor's list. True if there were any: the vCPU then needs a kick.
+// Puts each frame of a written range that holds code or page tables on the monitor's list. *tracked: there were any at all.
+// True if one was put there now: the vCPUs then need a kick.
 // Uses CAS reservation on note_head (never advancing past NOTE_RING_CAP) + hierarchical note_summary bitmap so full-ring
 // overflow neither leaves permanent zero holes nor misses concurrent lower-frame writes.
-bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes) {
+bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes, bool *tracked) {
     EngineCtx *c = ctx;
     bool any = false;
+    *tracked = false;
     if (!bytes || gpa >= c->ram_size)
         return false;
     uint64_t top = (bytes < c->ram_size - gpa) ? (gpa + bytes) : c->ram_size;
     for (uint64_t at = gpa & ~0xFFFULL; at < top; at += 4096) {
         uint32_t fr = (uint32_t)(at >> 12);
         unsigned char pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
-        if (!(pi & (PI_CODE | PI_PT)) || (pi & PI_NOTE))
+        if (!(pi & (PI_CODE | PI_PT)))
+            continue;
+        *tracked = true;
+        if (pi & PI_NOTE)
             continue;
         if (__atomic_fetch_or(&page_info[fr], PI_NOTE, __ATOMIC_SEQ_CST) & PI_NOTE)
             continue;

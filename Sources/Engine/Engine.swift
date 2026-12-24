@@ -1435,15 +1435,19 @@ public final class Engine {
     }
 
     /// Any thread: guest RAM was written other than by this engine. See `engine_note_write`.
-    public func noteWrite(gpa: UInt64, bytes: UInt64) {
+    /// Returns whether any page written is one the engine tracks.
+    @discardableResult
+    public func noteWrite(gpa: UInt64, bytes: UInt64) -> Bool {
+        var tracked = false
         guard engine_ctx_note_write(
             firstContext,
             (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self),
             (priv + Int(kOffNoteRing)).assumingMemoryBound(to: UInt32.self),
             (priv + Int(kOffNoteSummary)).assumingMemoryBound(to: UInt64.self),
             gpa,
-            bytes
-        ) else { return }
+            bytes,
+            &tracked
+        ) else { return tracked }
         if severalVCPUs {
             gate.condition.lock()
             let engines = gate.engines
@@ -1452,6 +1456,7 @@ public final class Engine {
         } else {
             interruptRequested()
         }
+        return tracked
     }
 
     /// Software walk with no permission checks.

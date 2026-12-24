@@ -134,7 +134,8 @@ void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pen
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
-void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+// Returns whether the engine tracks any page written: code it translated, or a page table it shadows.
+bool engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // Hybrid: an interrupt may be waiting. The monitor asks acknowledge_interrupt once IF allows.
 void engine_set_irq_line(EngineHandle *engine, bool level);
 // Hybrid: shared pointers to ctx->apic_tpr and ctx->apic_irr_prio for zero-exit CR8/TPR sync.
@@ -154,6 +155,8 @@ void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint
 // Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
 void engine_set_spec_msrs(EngineHandle *engine, uint64_t arch_capabilities, uint64_t spec_ctrl);
 uint64_t engine_get_spec_ctrl(EngineHandle *engine);
+// IA32_TSC_AUX, which rdtscp returns in ecx: the kernel puts the processor number there. Writes to it stay with TCG.
+void engine_set_tsc_aux(EngineHandle *engine, uint32_t tsc_aux);
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
 void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
@@ -224,7 +227,7 @@ void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
 bool engine_ctx_has_fast_ipi(void *ctx);
 void engine_spin_hint(void);
-bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes);
+bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes, bool *tracked);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

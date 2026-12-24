@@ -9626,7 +9626,7 @@ void mon_sync(void) {
                 c->x[0] = (u32)t;
                 c->x[2] = t >> 32;
                 if (n == SVC_RDTSCP)
-                    c->x[1] = 0;
+                    c->x[1] = (u32)c->tsc_aux;
                 break;
             }
             case SVC_RDMSR: {
@@ -9636,8 +9636,16 @@ void mon_sync(void) {
                 }
                 u64 v;
                 u32 msr = (u32)c->x[1];
-                if (c->hybrid && !msr_is_monitors_read(msr))
-                    stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_RDMSR, msr, 0);
+                if (c->hybrid && !msr_is_monitors_read(msr)) {
+                    // QEMU's own state (PAT, the MTRRs, machine check): asking for it costs a host call, not a trip through TCG.
+                    c->req_a[0] = msr;
+                    hostcall(HC_RDMSR);
+                    if (c->req_r[1])
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_RDMSR, msr, 0);
+                    c->x[0] = (u32)c->req_r[0];
+                    c->x[2] = c->req_r[0] >> 32;
+                    break;
+                }
                 if (!rdmsr(msr, &v)) {
                     x86_gp0();
                     break;
@@ -9661,13 +9669,12 @@ void mon_sync(void) {
                     break;
                 }
                 if (c->hybrid && !msr_is_monitors_write(msr)) {
-                    if (msr == 0x6E0) { // the TSC deadline, written at every timer change: a call to QEMU's APIC is all that TCG would do for it
-                        c->req_a[0] = 0x6E0;
-                        c->req_a[1] = val;
-                        hostcall(HC_WRMSR);
-                        if (!c->req_r[1])
-                            break;
-                    }
+                    // The TSC deadline, written at every timer change, and QEMU's own state as in SVC_RDMSR: a call is all TCG would do for them.
+                    c->req_a[0] = msr;
+                    c->req_a[1] = val;
+                    hostcall(HC_WRMSR);
+                    if (!c->req_r[1])
+                        break;
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_WRMSR, msr, 0);
                 }
                 if (!wrmsr(msr, val))
