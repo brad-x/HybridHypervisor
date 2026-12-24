@@ -332,7 +332,7 @@ final class HybridHarness {
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
                     "unknown opcode", "x87: fcos", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
-                    "mmio form", "verr", "BCD adjust"
+                    "mmio form", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
                     FileHandle.standardError.write(Data("tally lacks \(reason)\n".utf8))

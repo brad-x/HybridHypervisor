@@ -89,7 +89,7 @@ static void *producer_fn(void *arg) {
             // Massive burst > NOTE_RING_CAP (10,000 frames) to force overflow!
             uint32_t start = (tid * 2048U) % (NUM_FRAMES - 10240U);
             if (engine_ctx_note_write(&g_ctx, g_page_info, g_note_ring, g_note_summary,
-                                      (uint64_t)start << 12, 10240ULL << 12))
+                                      (uint64_t)start << 12, 10240ULL << 12, &(bool){false}))
                 atomic_fetch_add_explicit(&g_total_notes_enqueued, 1, memory_order_relaxed);
         } else {
             // Low-frame concurrent writes (Race A target: fr < consumer scan cursor).
@@ -98,7 +98,7 @@ static void *producer_fn(void *arg) {
             uint32_t cnt = 1U + (rng & 15U);
             if (fr + cnt > NUM_FRAMES) cnt = NUM_FRAMES - fr;
             if (engine_ctx_note_write(&g_ctx, g_page_info, g_note_ring, g_note_summary,
-                                      (uint64_t)fr << 12, (uint64_t)cnt << 12))
+                                      (uint64_t)fr << 12, (uint64_t)cnt << 12, &(bool){false}))
                 atomic_fetch_add_explicit(&g_total_notes_enqueued, 1, memory_order_relaxed);
         }
     }
@@ -112,7 +112,7 @@ int main(void) {
         g_page_info[fr] = PI_RAM | ((fr & 1U) ? PI_PT : PI_CODE);
 
     // Phase 1: Deterministic forced overflow (> NOTE_RING_CAP without draining) -> verify note_head never exceeds tail + NOTE_RING_CAP!
-    bool any = engine_ctx_note_write(&g_ctx, g_page_info, g_note_ring, g_note_summary, 0, (uint64_t)(NOTE_RING_CAP + 1000U) << 12);
+    bool any = engine_ctx_note_write(&g_ctx, g_page_info, g_note_ring, g_note_summary, 0, (uint64_t)(NOTE_RING_CAP + 1000U) << 12, &(bool){false});
     if (!any) { fprintf(stderr, "FAIL: deterministic burst returned false\n"); return 1; }
     uint32_t diff = g_ctx.note_head - g_ctx.note_tail;
     if (diff != NOTE_RING_CAP) {
