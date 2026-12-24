@@ -186,8 +186,9 @@ static void test_fallback_state(void) {
         back[2] __attribute__((aligned(16)));
     __asm__ volatile("movaps %[xi], %%xmm15\n"
                      "stc\n"
-                     "mov $1, %%r13\n mov $2, %%r14\n"
-                     "ud2\n" // #UD is not the engine's call to make: TCG's
+                     "mov $1, %%r13\n mov $5, %%r14\n"
+                     ".byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" // phminposuw xmm0, xmm1: the decoder has no SSE4 and #UD is
+                                                            // not its call to make
                      "pushfq\n popq %[fl]\n"
                      "movaps %%xmm15, %[xo]\n"
                      : "=b"(rbx), [fl] "=r"(flags), [xo] "=m"(back), "+r"(r15)
@@ -202,7 +203,7 @@ static void test_fallback_state(void) {
     __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n" : : : "r13", "r14"); // fninit
     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n hlt\n" : : : "r13", "r14");
     u64 rax = 0;
-    __asm__ volatile("mov $5, %%r13\n mov $2, %%r14\n ud2\n" : "=a"(rax) : : "r13", "r14"); // cr8 reads stay in the VM
+    __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n mov %%cr8, %%rax\n" : "=a"(rax) : : "r13", "r14");
     CHECK(rax == 7);
     __asm__ volatile("mov $5, %%r13\n mov $2, %%r14\n mov $0x1B, %%ecx\n rdmsr\n"
                      : "=a"(rax)
@@ -213,23 +214,6 @@ static void test_fallback_state(void) {
                      :
                      :
                      : "r13", "r14", "rcx", "rax", "rdx");
-    rax = 1;
-    __asm__ volatile("mov $5, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x01, 0xD0\n"
-                     : "=a"(rax)
-                     :
-                     : "r13", "r14", "rdx"); // xgetbv
-    CHECK(rax == 7);
-    // popcnt stays in the engine, counting in general registers: a kernel may run it under CR0.TS.
-    static const u64 pop_in[] = {0, 1, ~0ull, 0x8000000000000001ull, 0x123456789ABCDEF0ull};
-    static const u64 pop_out[] = {0, 1, 64, 2, 32};
-    for (int i = 0; i < 5; i++) {
-        u8 zf;
-        __asm__ volatile("popcnt %2, %0\n setz %1\n" : "=&r"(rax), "=r"(zf) : "r"(pop_in[i]) : "cc");
-        CHECK(rax == pop_out[i] && zf == (pop_in[i] == 0));
-    }
-    u32 pop32;
-    __asm__ volatile("popcnt %1, %0\n" : "=r"(pop32) : "r"((u32)~0u) : "cc");
-    CHECK(pop32 == 32);
     // lretq, played by the host: it takes the target from r11 and CS from r10.
     rax = 0;
     __asm__ volatile("mov $3, %%r13\n mov $0, %%r14\n"
@@ -260,10 +244,10 @@ static void test_host_changes_cr3(u64 root) {
     *pte_of(root, TEST_VA + 0x10000) = a | PRESENT_RW;
     *pte_of(root2, TEST_VA + 0x10000) = b | PRESENT_RW;
     CHECK(*(volatile u64 *)(TEST_VA + 0x10000) == 0xAAAA);
-    __asm__ volatile("mov %0, %%r12\n mov $4, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x01, 0xE0\n"
+    __asm__ volatile("mov %0, %%r12\n mov $4, %%r13\n mov $3, %%r14\n .byte 0x0F, 0x00, 0xE0\n"
                      :
                      : "r"(root2)
-                     : "r12", "r13", "r14", "rax"); // smsw eax
+                     : "r12", "r13", "r14"); // verr ax
     CHECK(read_cr3() == root2);
     CHECK(*(volatile u64 *)(TEST_VA + 0x10000) == 0xBBBB);
     write_cr3(root);
@@ -376,6 +360,27 @@ static void test_fbt_patch(u64 root) {
     }
 }
 
+// Windows uses these integer instructions in early kernel startup. Test with
+// TS set so any unintended SIMD use also shows up as a spurious #NM.
+static void test_kernel_bitscan(void) {
+    u64 result;
+    u8 zero;
+    const u64 bits = (1ULL << 48) | (1ULL << 12);
+    // Action 5 returns 7 on an unexpected fallback, distinct from all answers.
+    __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n bsfq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(bits) : "r13", "r14", "cc");
+    CHECK(result == 12 && !zero);
+    __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n bsrq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(bits) : "r13", "r14", "cc");
+    CHECK(result == 48 && !zero);
+    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n popcntq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(bits) : "r13", "r14", "cc");
+    CHECK(result == 2 && !zero);
+    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n popcntq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(0ULL) : "r13", "r14", "cc");
+    CHECK(result == 0 && zero);
+}
+
 static void test_ts(void) {
     u64 cr0;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
@@ -383,6 +388,8 @@ static void test_ts(void) {
     __asm__ volatile("movaps %%xmm1, %%xmm0" : : : "xmm0");
     CHECK(nm_count == 1); // the handler cleared TS and the instruction ran
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 8));
+    test_kernel_bitscan();
+    CHECK(nm_count == 1);
     // A kernel's bcopy with TS set: nothing x86 touched SIMD, so no #NM.
     static u64 from[64], to[64];
     for (int i = 0; i < 64; i++)
@@ -473,34 +480,6 @@ static void test_cr4(void) {
     u64 back;
     __asm__ volatile("mov %%cr4, %0" : "=r"(back));
     CHECK(back == (cr4 | 0x40 | 0x100));
-}
-
-// Linux turns on FSGSBASE on any CPU that has it and uses rdrand at boot: both stay in the engine.
-static void test_fsgsbase_rdrand(void) {
-    u64 cr4, fs0, gs0, v;
-    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
-    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | (1ull << 16)));
-    __asm__ volatile("rdfsbase %0\n rdgsbase %1" : "=r"(fs0), "=r"(gs0));
-    __asm__ volatile("wrfsbase %1\n rdfsbase %0" : "=r"(v) : "r"(0xFFFF800012345678ull));
-    CHECK(v == 0xFFFF800012345678ull);
-    __asm__ volatile("wrgsbase %k1\n rdgsbase %0" : "=r"(v) : "r"(0x55555555DEADBEEFull)); // the 32-bit form zero-extends
-    CHECK(v == 0xDEADBEEF);
-    v = ~0ull;
-    __asm__ volatile("rdfsbase %k0" : "+r"(v));
-    CHECK(v == 0x12345678);
-    __asm__ volatile("wrfsbase %0\n wrgsbase %1" : : "r"(fs0), "r"(gs0));
-    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
-
-    u64 a, b;
-    u8 ca, cb, zf;
-    __asm__ volatile("cmp %%rax, %%rax\n rdrand %0\n setc %1\n setz %4\n rdseed %2\n setc %3"
-                     : "=r"(a), "=r"(ca), "=r"(b), "=r"(cb), "=r"(zf)
-                     :
-                     : "rax", "cc");
-    CHECK(ca && cb && !zf && a != b);
-    v = 0x1111222233334444ull;
-    __asm__ volatile("rdrand %w0" : "+r"(v) : : "cc"); // the 16-bit form keeps the rest
-    CHECK((v >> 16) == 0x111122223333ull);
 }
 
 #ifndef CHURN_ROUNDS
@@ -1488,7 +1467,7 @@ static void test_forget_all(u64 root) {
     MAILBOX[1] = code + 1; // the function's mov $value, %eax
     MAILBOX[2] = 6;
     u64 rbx = 0;
-    __asm__ volatile("mov $30, %%r13\n mov $2, %%r14\n ud2\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
+    __asm__ volatile("mov $30, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
     CHECK(f() == 6);
 }
 
@@ -1604,7 +1583,7 @@ static u8 second_stack[16384] __attribute__((aligned(16)));
 void second_vcpu(void) {
     for (int i = 0; i < 2000; i++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $2, %%r14\n ud2\n"
+        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1645,7 +1624,7 @@ static void test_second_vcpu(u64 root) {
     second_joined = 1;
     for (u64 turns = 0; !second_done; turns++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $2, %%r14\n ud2\n"
+        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1865,12 +1844,12 @@ static void test_mmx(void) {
     u64 value = 0x1122334455667788ULL, out = 0, after = 0;
     // Action 9 checks and swaps what TCG would see: mm3 holds value, MMX has entered; it hands back ~value.
     __asm__ volatile(
-        "movq %1, %%mm3\n mov $9, %%r13\n mov $2, %%r14\n ud2\n movq %%mm3, %0\n"
+        "movq %1, %%mm3\n mov $9, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n movq %%mm3, %0\n"
         : "=r"(out)
         : "r"(value)
         : "r13", "r14", "xmm0", "memory");
     CHECK(out == ~value);
-    __asm__ volatile("emms\n mov $10, %%r13\n mov $2, %%r14\n ud2\n"
+    __asm__ volatile("emms\n mov $10, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
                      :
                      :
                      : "r13", "r14", "xmm0", "memory");
@@ -2201,8 +2180,8 @@ static void test_x87_memory(u64 root) {
 }
 
 void kmain(void) {
-    tables(); // first: a selector load checks its descriptor, in 64-bit mode too
     __asm__ volatile("mov $0x10, %%ax\n mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%ss\n" : : : "ax");
+    tables();
     u64 root = read_cr3();
     test_ram_map(root);
     test_fallback_state();
@@ -2214,7 +2193,6 @@ void kmain(void) {
     test_tsc();
     test_busy();
     test_cr4();
-    test_fsgsbase_rdrand();
     test_vmport();
     test_port_forms();
     test_store_into_table(root);

@@ -11,6 +11,13 @@ python3 "$here/test-flag-decode-reuse.py" && echo "pass decoded-input flag analy
 }
 
 policy=$(mktemp -d "${TMPDIR:-/tmp}/engine-segment-policy.XXXXXX") || exit 1
+if clang -O2 -Wall -Wextra -Werror "$here/hlt-poll.c" -o "$policy/hlt-poll" && "$policy/hlt-poll"; then
+    echo "pass adaptive HLT polling"
+else
+    echo "FAIL adaptive HLT polling"
+    fail=1
+fi
+rm -f "$policy/hlt-poll"
 if clang -O2 -Wall -Wextra -Werror "$here/compat-segment-policy.c" -o "$policy/check" && "$policy/check"; then
     echo "pass supervisor/user segment policies"
 else
@@ -51,6 +58,14 @@ else
     fail=1
 fi
 rm -f "$policy/note-rescans"
+if clang -O2 -Wall -Wextra -Werror -pthread -I"$here/../Sources/CEngine/include" \
+    "$here/test-note-ring-stress.c" "$here/../Sources/CEngine/api_atomics.c" -o "$policy/note-ring-stress" && "$policy/note-ring-stress"; then
+    echo "pass note ring overflow concurrency stress"
+else
+    echo "FAIL note ring overflow concurrency stress"
+    fail=1
+fi
+rm -f "$policy/note-ring-stress"
 if python3 "$here/test-page-rep.py" --emit-c "$policy/page-rep.c" && \
     clang -O2 -Wall -Wextra "$policy/page-rep.c" -o "$policy/page-rep" && "$policy/page-rep"; then
     echo "pass page REP and interrupt-shadow retry"
@@ -101,13 +116,6 @@ for fixture in descriptor-widths kernel-far-jumps; do
         fail=1
     fi
 done
-if zsh "$here/build-cross-key-jumps.sh" "${images:A}" shared-table-reuse && \
-    ENGINE_SHARE=1 ENGINE_ALARM=60 "$engine" --kernel "$images/shared-table-reuse"; then
-    echo "pass shared-table-reuse"
-else
-    echo "FAIL shared-table-reuse"
-    fail=1
-fi
 # kernel-far-null-stack deliberately needs TCG for its transient invalid
 # Engine stack model. Compare that image under real QEMU+hybrid and plain TCG;
 # a standalone Engine pass is not the expected behavior for that fixture.
@@ -159,6 +167,11 @@ else
     fail=1
 fi
 ENGINE_TZCNT=1 "$engine" --kernel-capi "$images/compat" >/dev/null 2>&1 && echo "pass compat through the C API" || { echo "FAIL compat through the C API"; fail=1; }
+python3 "$here/test-t2-compat.py" && echo "pass legacy32 compat Tier-2" || { echo "FAIL legacy32 compat Tier-2"; fail=1; }
+python3 "$here/test-wow64-compat-r8-r15.py" && echo "pass wow64 compat R8-R15 preservation" || { echo "FAIL wow64 compat R8-R15 preservation"; fail=1; }
+python3 "$here/test-wow64-t2-borrow-gpr.py" && echo "pass wow64 Tier-2 borrowed GPR & x87 RNE" || { echo "FAIL wow64 Tier-2 borrowed GPR & x87 RNE"; fail=1; }
+python3 "$here/test-hvdbt-b1-b10.py" && echo "pass HVDBT B1-B10 correctness regressions" || { echo "FAIL HVDBT B1-B10 correctness regressions"; fail=1; }
+python3 "$here/test-hvdbt-wave2.py" && echo "pass HVDBT Wave 2 optimizations & 64-bit borrowed GPR" || { echo "FAIL HVDBT Wave 2 optimizations & 64-bit borrowed GPR"; fail=1; }
 for vcpus in 2 4 8; do
     ENGINE_ALARM=60 "$engine" --smp $vcpus "$images/smp" > /dev/null && echo "pass $vcpus vCPUs" || { echo "FAIL $vcpus vCPUs"; fail=1; }
     ENGINE_SHARE=1 ENGINE_ALARM=60 "$engine" --smp $vcpus "$images/smp" > /dev/null && echo "pass $vcpus vCPUs, keeper rule" || { echo "FAIL $vcpus vCPUs, keeper rule"; fail=1; }

@@ -119,6 +119,12 @@ int addr_reg(const Insn *in) {
     return cur;
 }
 
+static inline bool disp_fits_arm_imm(i64 disp, int access) {
+    u32 s = log2sz(access);
+    return (disp >= 0 && !(disp & (access - 1)) && (disp >> s) < 4096) ||
+           (disp >= -256 && disp < 256);
+}
+
 Addr addr_prepare(const Insn *in, int access) {
     Addr a = {0};
     int segr = in->seg == 1 ? R_FS : in->seg == 2 ? R_GS : -1;
@@ -143,6 +149,70 @@ Addr addr_prepare(const Insn *in, int access) {
         return a;
     }
     if (in->addr32 || in->riprel) {
+        // 32-bit Legacy / Compat fast addressing: fold ARM-immediate offsets, 32-bit [disp32] page base caching,
+        // and indexed [base + index<<scale] directly into ARM64 load/store instructions. Stage-1 unmapped >= 4 GiB
+        // space traps any 4 GiB wrap and falls back to tr_single_step + addr_reg.
+        if (tr_compat && !in->addr16 && !in->riprel && !tr_single_step) {
+            if (segr >= 0) {
+                if (in->no_base && in->no_index && in->disp >= 0 && disp_fits_arm_imm(in->disp, access)) {
+                    a.base = segr;
+                    a.imm = in->disp;
+                    return a;
+                }
+                if (!in->no_base && in->no_index && disp_fits_arm_imm(in->disp, access)) {
+                    tr_ad_page = ~0ULL;
+                    add_reg(0, 0, 0, AD, in->base, segr, 0);
+                    a.base = AD;
+                    a.imm = in->disp;
+                    return a;
+                }
+                a.base = addr_reg(in);
+                return a;
+            }
+            if (in->no_base && in->no_index) {
+                u64 target = (u32)in->disp;
+                u64 pg = target & ~0xfffULL;
+                u32 off = (u32)(target & 0xfffULL);
+                if (tr_opt_peep && ((off & (u32)(access - 1)) == 0 || off < 256)) {
+                    if (pg != tr_ad_page) {
+                        movimm(AD, pg);
+                        tr_ad_page = pg;
+                    }
+                    a.base = AD;
+                    a.imm = (i64)off;
+                    return a;
+                }
+                a.base = addr_reg(in);
+                return a;
+            }
+            if (in->no_base) {
+                if (disp_fits_arm_imm(in->disp, access)) {
+                    tr_ad_page = ~0ULL;
+                    add_reg(0, 0, 0, AD, XZR, in->index, in->scale);
+                    a.base = AD;
+                    a.imm = in->disp;
+                    return a;
+                }
+                a.base = addr_reg(in);
+                return a;
+            }
+            if (in->no_index) {
+                if (disp_fits_arm_imm(in->disp, access)) {
+                    a.base = in->base;
+                    a.imm = in->disp;
+                    return a;
+                }
+                a.base = addr_reg(in);
+                return a;
+            }
+            if (disp_fits_arm_imm(in->disp, access)) {
+                tr_ad_page = ~0ULL;
+                add_reg(0, 0, 0, AD, in->base, in->index, in->scale);
+                a.base = AD;
+                a.imm = in->disp;
+                return a;
+            }
+        }
         a.base = addr_reg(in);
         return a;
     }
@@ -197,7 +267,9 @@ Addr addr_prepare(const Insn *in, int access) {
 void ldst(int opc, int sz, int rt, Addr a) {
     u32 s = log2sz(sz);
     if (a.reg_form) {
-        E(s << 30 | 0x38200800u | opc << 22 | a.index << 16 | 3u << 13 | (a.shift ? 1u : 0) << 12 | a.base << 5 | rt);
+        u32 opt = (a.shift & 0x80) ? 6u : 3u;
+        u32 sh = (a.shift & 7) ? 1u : 0u;
+        E(s << 30 | 0x38200800u | opc << 22 | a.index << 16 | opt << 13 | sh << 12 | a.base << 5 | rt);
     } else if (a.imm >= 0 && !(a.imm & (sz - 1)) && (a.imm >> s) < 4096) {
         E(s << 30 | 0x39000000u | opc << 22 | (u32)(a.imm >> s) << 10 | a.base << 5 | rt);
     } else if (a.imm >= -256 && a.imm < 256) {
@@ -346,6 +418,12 @@ static void alu_flags(int alu, int sz, int live, int a, int b, int r) {
             if (alu == ALU_AND || alu == ALU_TEST) {
                 lsl_imm(0, S5, a, k);
                 logic_sh(0, 3, 0, XZR, S5, b, 0, k);
+            } else if (!(live & (F_C | F_V))) {
+                // FEAT_FlagM2 SETF8/SETF16: 1-instruction N/Z when C and V are dead (avoids LSL+TST and S5 clobber).
+                if (sz == 1)
+                    setf8(r);
+                else
+                    setf16(r);
             } else {
                 lsl_imm(0, S5, r, k);
                 logic_reg(0, 3, 0, XZR, S5, S5);
@@ -373,6 +451,16 @@ static int imm_to(const Insn *in, int scratch) {
         v &= 0xff;
     if (!v)
         return XZR;
+    // Materialize masks such as 0x00ffffff in one word. ORR from ZR
+    // does not set flags, and the W form still zero-extends the result.
+    if (v > 0xffff && tr_opt_peep) {
+        u32 enc;
+        int wide = v > 0xffffffffULL;
+        if (logimm(v, wide, &enc)) {
+            E(((u32)wide << 31) | 0x32000000u | enc | (XZR << 5) | scratch);
+            return scratch;
+        }
+    }
     movimm(scratch, v);
     return scratch;
 }
@@ -454,6 +542,21 @@ static void emit_alu(const Insn *in, int live) {
     int dst_gpr = in->to_reg ? in->reg : in->rm;
     bool dst_high = in->to_reg ? in->high_reg : in->high_rm;
 
+    // Fast path: narrow (8/16-bit) sbb r, r -> 2..4 ARM64 insns, zero AD clobber!
+    if (narrow && alu == ALU_SBB && dst_is_reg && !mem && !use_imm && !dst_high &&
+        !in->high_reg && !in->high_rm && dst_gpr == src) {
+        if (live & F_A)
+            mov_reg(1, R_AF, XZR);
+        if (live & F_NZCV)
+            adc(0, 1, 1, S2, XZR, XZR); // sbcs wS2, wzr, wzr (exact N,Z,C,V and wS2 = -CF)
+        else
+            adc(0, 1, 0, S2, XZR, XZR); // sbc wS2, wzr, wzr
+        if (live & (F_P | F_A))
+            mov_reg(0, R_PF, S2);
+        bfi(1, dst_gpr, S2, 0, sz * 8);
+        return;
+    }
+
     // Fast path: 32/64-bit, no store. One flag-setting ALU instruction.
     if (!narrow && (dst_is_reg || !wb)) {
         int rd = !wb ? XZR : dst_gpr;
@@ -520,6 +623,16 @@ static void emit_alu(const Insn *in, int live) {
                     cfinv();
                 return;
             }
+        }
+        // SBC(d, all_ones) = AddWithCarry(d, 0, C). Our host C
+        // already represents !CF. This preserves NZCV and avoids loading
+        // the all-ones register. Keep the normal lazy AF path when needed.
+        if (tr_opt_peep && use_imm && alu == ALU_SBB && !(live & F_A) &&
+            imm == (sf ? -1LL : 0xffffffffLL)) {
+            adc(sf, 0, sets, rd, dst, XZR);
+            if ((live & F_P) && rd != R_PF)
+                mov_reg(0, R_PF, rd);
+            return;
         }
         if (use_imm)
             src = imm_to(in, S1);
@@ -903,14 +1016,25 @@ static u64 shift_helper_descriptor(const Insn *in, int kind) {
     return descriptor;
 }
 
+// The count has already been masked by the decoder. A zero count
+// preserves flags and data, but the memory form still checks write access.
+// Match the existing CL=0 path and keep faults at the guest instruction.
+static void emit_zero_count_shift(const Insn *in) {
+    if (!in->rm_reg) {
+        Addr a = addr_prepare(in, in->sz);
+        ldst(1, in->sz, S0, a);
+        ldst(0, in->sz, S0, a);
+    } else if (in->sz == 4) {
+        mov_reg(0, in->rm, in->rm);
+    }
+}
+
 static void emit_shift(const Insn *in, int live) {
     int sz = in->sz, sf = sz == 8, bits = sz * 8, kind = in->sub == SH_SAL ? SH_SHL : in->sub;
     bool mem = !in->rm_reg, rot = kind < SH_SHL, thru = kind == SH_RCL || kind == SH_RCR;
     Addr a = {0};
-    if (in->has_imm && !in->imm && !(thru && false)) {
-        // Masked count of zero: nothing happens except the implicit zero-extension of a 32-bit register.
-        if (!mem && sz == 4)
-            mov_reg(0, in->rm, in->rm);
+    if (in->has_imm && !in->imm) {
+        emit_zero_count_shift(in);
         return;
     }
     if (mem) {
@@ -1415,8 +1539,7 @@ static void emit_shd(const Insn *in, int live) {
     bool mem = !in->rm_reg, right = in->sub;
     Addr a = {0};
     if (in->has_imm && !in->imm) {
-        if (!mem && sz == 4)
-            mov_reg(0, in->rm, in->rm);
+        emit_zero_count_shift(in);
         return;
     }
     if (mem) {
@@ -1522,14 +1645,30 @@ static void emit_shd(const Insn *in, int live) {
 }
 
 // ---- multiply and divide ----
-// Flags after multiply: CF=OF=(hi != cmp). The other arithmetic flags are undefined and left.
+// EQ means the product fits. ARM C is inverted x86 CF, so set C:V to 10 if it fits, 01 otherwise.
+static void mul_flags_from_eq(void) {
+    cset(S4, 0);
+    add_imm(1, 0, 0, S4, S4, 1);
+    rmif(S4, 0, 3);
+}
+
 static void mul_flags(int hi, int cmp_val, int live) {
     if (!(live & (F_C | F_V)))
         return;
     add_reg(1, 1, 1, XZR, hi, cmp_val, 0);
-    cset(S4, 0);
-    add_imm(1, 0, 0, S4, S4, 1);
-    rmif(S4, 0, 3);
+    mul_flags_from_eq();
+}
+
+// Both inputs are read before any guest register is written, including EAX/EDX aliases.
+static void mul32_wide(int a, int b, bool sign, int live) {
+    // SMULL/UMULL Xtmp, Wa, Wb ignores the upper halves and retains the full product.
+    E((sign ? 0x9B207C00u : 0x9BA07C00u) | b << 16 | a << 5 | S2);
+    if (live & (F_C | F_V)) {
+        // CMP Xtmp, Wtmp, SXTW/UXTW subtracts the same extended low half as mul_flags.
+        // Keep the resulting N/Z and leave lazy PF/AF untouched, as in the generic path.
+        E(0xEB20001Fu | S2 << 16 | (sign ? 6u : 2u) << 13 | S2 << 5);
+        mul_flags_from_eq();
+    }
 }
 
 static void emit_mul1(const Insn *in, int live) {
@@ -1538,6 +1677,12 @@ static void emit_mul1(const Insn *in, int live) {
     if (!in->rm_reg)
         ldst(1, sz, S0, addr_prepare(in, sz));
     int s = in->rm_reg ? gpr_read(in->rm, sz, in->high_rm, S0) : S0;
+    if (sz == 4 && tr_opt_peep) {
+        mul32_wide(0, s, sign, live);
+        mov_reg(0, 0, S2);
+        lsr_imm(1, 2, S2, 32); // logical shift also clears the upper half of RDX
+        return;
+    }
     if (sz == 8) {
         if (sign)
             smulh(S2, 0, s);
@@ -1630,6 +1775,11 @@ static void emit_imul(const Insn *in, int live) {
     }
     if (sz == 4 && !(live & (F_C | F_V))) {
         mul(0, in->reg, a, s);
+        return;
+    }
+    if (sz == 4 && tr_opt_peep) {
+        mul32_wide(a, s, true, live);
+        mov_reg(0, in->reg, S2);
         return;
     }
     sext64(S3, a, sz);
@@ -1864,14 +2014,19 @@ static void emit_bitscan(const Insn *in, int live) {
     if (!in->rm_reg)
         ldst(1, sz, S0, addr_prepare(in, sz));
     int s0 = in->rm_reg ? in->rm : S0;
-    int s1 = (sz == 8) ? s0 : S1;
-    if (sz != 8)
+    bool direct = in->op == OP_POPCNT && tr_opt_hw_popcnt && tr_has_isa_cssc && sz >= 4;
+    int s1 = (sz == 8 || direct) ? s0 : S1;
+    if (sz != 8 && !direct)
         uext(S1, s0, sz);
     if (in->op == OP_BSF || in->op == OP_BSR) {
         logic_reg(1, 3, 0, XZR, s1, s1); // Z set for a zero source; the other flags are undefined
         if (in->op == OP_BSF) {
-            rbit(1, S2, s1);
-            clz(1, S2, S2);
+            if (tr_has_isa_cssc) {
+                ctz(1, S2, s1);
+            } else {
+                rbit(1, S2, s1);
+                clz(1, S2, S2);
+            }
         } else {
             clz(1, S2, s1);
             E(0xD2401400u | (u32)S2 << 5 | (u32)S2); // eor x22, x22, #63 (= 63 - clz)
@@ -1889,9 +2044,14 @@ static void emit_bitscan(const Insn *in, int live) {
             mov_reg(0, R_PF, s1);
         return;
     }
-    if (sz == 8 && s1 != S1)
+    // CNT Wd, Wn ignores the upper half. Preserve other guest bits
+    // only for a 16-bit destination. The result also supplies ZF even
+    // when the input register aliases the destination.
+    if (sz == 8 && !direct)
         mov_reg(1, S1, s1);
-    if (tr_opt_hw_popcnt && (!tr_hybrid || tr_cpl == 3)) {
+    if (tr_opt_hw_popcnt && tr_has_isa_cssc) {
+        cnt(sf, direct ? in->reg : S2, s1);
+    } else if (tr_opt_hw_popcnt && (!tr_hybrid || tr_cpl == 3)) {
         // Hardware NEON POPCNT (4 insns vs 13-insn SWAR): ZF for a zero source, other arith flags clear.
         // Uses v27 (outside YMM8..15 cache pool {v24,v25,v29,v31}) so YMM cache stays warm.
         // In hybrid Ring-3, if CR0.TS=1 traps EC=0x07 on fmov d27, x17, Monitor/monitor.c emulates
@@ -1904,7 +2064,7 @@ static void emit_bitscan(const Insn *in, int live) {
         E(0x1E260000u | V_POP << 5 | (u32)S2);
     } else {
         // Pure-integer 64-bit SWAR popcnt (Ring-0 hybrid or LC_HVDBT_NO_HW_POPCNT=1).
-        // Preserves S1 for the ZF check below.
+        // The final count fits in the low byte of S2.
         lsr_imm(1, S2, S1, 1);
         and_imm_x(S2, S2, 0x5555555555555555ULL);
         add_reg(1, 1, 0, S2, S1, S2, 0);          // S2 = S1 - ((S1 >> 1) & 0x5555...)
@@ -1919,31 +2079,43 @@ static void emit_bitscan(const Insn *in, int live) {
         add_reg_sh(1, 0, 0, S2, S2, S2, 1, 32);
         and_imm_x(S2, S2, 0x7fULL);
     }
-    gpr_write(in->reg, sz, false, S2);
-    if (live) {
-        logic_reg(1, 3, 0, XZR, S1, S1); // N from the source's sign bit is wrong for popcnt: clear N below
-        rmif(XZR, 0, 8);
-        cfinv();
-        if (live & F_P) {
-            movimm(R_PF, 1);
-        }
-        if (live & F_A)
-            mov_reg(1, R_AF, R_PF);
+    if (!direct)
+        gpr_write(in->reg, sz, false, S2);
+    if (live & F_NZCV) {
+        // Count is in 0..64, so TST clears N and V along with host C.
+        int count = direct ? in->reg : S2;
+        logic_reg(0, 3, 0, XZR, count, count);
+        if (live & F_C)
+            cfinv();
     }
+    if (live & F_P)
+        movimm(R_PF, 1);
+    if (live & F_A)
+        mov_reg(1, R_AF, R_PF);
 }
 
 // ---- strings ----
 static void emit_string(const Insn *in) {
     int sz = in->sz, sub = in->sub, ls = log2sz(sz);
-    if ((in->addr32 && !tr_compat) || in->addr16 || in->seg) {
+    if (in->addr16 || in->seg) {
         emit_stop(in->rip, "string instruction with an address-size or segment override");
         return;
     }
-    int sf = !tr_compat;
+    bool addr32_64 = (!tr_compat && in->addr32);
+    int cnt_sf = (!tr_compat && !in->addr32) ? 1 : 0;
+    int sf = cnt_sf;
     u32 *start = tr_cc;
     u32 *skip = 0;
-    if (in->rep && !tr_no_bulk_rep && (sub == 0 || sub == 2)) {
+    if (in->rep && !tr_no_bulk_rep && (sub == 0 || sub == 2) && !addr32_64) {
         // Bulk first: a stub moves whole 32-byte chunks with exact registers between them. The plain loop below does what is left.
+        if (!cnt_sf) {
+            mov_reg(0, S0, 1); // zero-extend ECX before 64-bit threshold compare
+            add_imm(1, 1, 0, S0, S0, (u32)(32 / sz));
+        } else {
+            add_imm(1, 1, 0, S0, 1, (u32)(32 / sz)); // less than a chunk skips the stub cleanly
+        }
+        u32 *shorter = tr_cc;
+        tbz(1, S0, 63, 0);
         u32 *wraps[2] = {0, 0};
         if (tr_compat) { // the stub's sums are 64 bits wide: a run that would pass 4 GB takes the plain loop, which wraps
             add_reg(1, 0, 0, S0, 7, 1, ls);
@@ -1975,15 +2147,25 @@ static void emit_string(const Insn *in) {
         for (int i = 0; i < 2; i++)
             if (wraps[i])
                 *wraps[i] |= ((u32)(tr_cc - wraps[i]) & 0x7ffff) << 5;
+        *shorter |= ((u32)(tr_cc - shorter) & 0x3fff) << 5;
     }
     if (in->rep) {
         skip = tr_cc;
-        cbz(0, 1, 1, 0);
+        cbz(0, cnt_sf, 1, 0);
     }
     E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
     if (ls)
         lsl_imm(1, S4, S4, ls);
-    Addr rsi = {.base = 6}, rdi = {.base = 7};
+    u32 *element = tr_cc;
+    Addr rsi = {.base = addr32_64 ? S3 : 6};
+    Addr rdi = {.base = addr32_64 ? AD : 7};
+    if (addr32_64) {
+        tr_ad_page = ~0ULL;
+        if (sub == 0 || sub == 1 || sub == 3)
+            mov_reg(0, S3, 6); // zero-extend ESI into scratch without mutating RSI before memop
+        if (sub == 0 || sub == 1 || sub == 2 || sub == 4)
+            mov_reg(0, AD, 7); // zero-extend EDI into scratch without mutating RDI before memop
+    }
     switch (sub) {
         case 0: // movs
             ldst(1, sz, S2, rsi);
@@ -2016,11 +2198,15 @@ static void emit_string(const Insn *in) {
             break;
     }
     if (in->rep) {
-        add_imm(1, 1, 0, 1, 1, 1);
-        if (sub == 1 || sub == 4)
+        add_imm(cnt_sf, 1, 0, 1, 1, 1);
+        if (sub == 1 || sub == 4) {
             b_cond(in->rep == 0xF3 ? 0 : 1, (int)(start - tr_cc));
-        else
-            b_rel((int)(start - tr_cc));
+        } else {
+            // Stay in element loop up to 16 elements; return to start every 16 for IRQ boundary.
+            ubfx(0, S0, 1, 0, 4);
+            cbz(1, 0, S0, (int)(element - tr_cc));
+            cbz(1, cnt_sf, 1, (int)(start - tr_cc));
+        }
         *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
     }
 }
@@ -2069,7 +2255,7 @@ static void emit_mov(const Insn *in) {
 
 static void emit_lea(const Insn *in) {
     // Fast direct-to-destination LEA for 32/64-bit without addr16/addr32 override: avoids trailing MOV rd, AD.
-    if ((in->sz == 8 || in->sz == 4) && !in->addr16 && !in->addr32 && !tr_compat) {
+    if ((in->sz == 8 || in->sz == 4) && !in->addr16 && (!in->addr32 || tr_compat)) {
         int rd = in->reg, sf = in->sz == 8;
         if (in->riprel) {
             u64 target = in->next + in->disp;
@@ -2095,6 +2281,18 @@ static void emit_lea(const Insn *in) {
                 mov_reg(sf, rd, cur);
             return;
         }
+        if (!has_idx && cur == XZR && tr_compat && tr_opt_peep) {
+            u64 target = (u32)in->disp;
+            u64 pg = target & ~0xfffULL;
+            u32 off = (u32)(target & 0xfffULL);
+            if (tr_ad_page == pg) {
+                if (off == 0)
+                    mov_reg(sf, rd, AD);
+                else
+                    add_imm(sf, 0, 0, rd, AD, off);
+                return;
+            }
+        }
         if (has_idx) {
             int dst_idx = has_disp ? AD : rd;
             if (has_disp)
@@ -2114,7 +2312,7 @@ static void emit_lea(const Insn *in) {
             else if (cur == XZR)
                 movimm(rd, sf ? (u64)in->disp : ((u64)in->disp & 0xffffffffULL));
             else {
-                movimm(S4, (u64)in->disp);
+                movimm(S4, sf ? (u64)in->disp : ((u64)in->disp & 0xffffffffULL));
                 add_reg(sf, 0, 0, rd, cur, S4, 0);
             }
         }
@@ -2347,7 +2545,7 @@ static void emit_pop(const Insn *in) {
                 ldst(1, sz, 4, a);
             else {
                 ldst(1, 2, S0, a);
-                add_imm(1, 0, 0, 4, 4, 2);
+                add_imm(!tr_compat, 0, 0, 4, 4, 2);
                 bfi(1, 4, S0, 0, 16);
             }
             return;
@@ -2360,7 +2558,7 @@ static void emit_pop(const Insn *in) {
             Addr a = {.base = 4};
             ldst(1, 2, S0, a);
             bfi(1, in->rm, S0, 0, 16);
-            add_imm(1, 0, 0, 4, 4, 2);
+            add_imm(!tr_compat, 0, 0, 4, 4, 2);
         }
         return;
     }
@@ -2368,7 +2566,7 @@ static void emit_pop(const Insn *in) {
     Addr s = {.base = 4};
     ldst(1, sz, S2, s);
     Insn t = *in;
-    add_imm(1, 0, 0, S3, 4, sz);
+    add_imm(!tr_compat, 0, 0, S3, 4, sz);
     if (!t.no_base && t.base == 4)
         t.base = S3;
     if (!t.no_index && t.index == 4)
@@ -2376,7 +2574,277 @@ static void emit_pop(const Insn *in) {
     int addr = addr_reg(&t);
     Addr d = {.base = addr};
     ldst(0, sz, S2, d);
-    add_imm(1, 0, 0, 4, 4, sz);
+    add_imm(!tr_compat, 0, 0, 4, 4, sz);
+}
+
+static void patch_cond_branches(u32 **sites, const u8 *kinds, int count, u32 *target) {
+    for (int i = 0; i < count; i++) {
+        i64 off = target - sites[i];
+        u32 mask = kinds[i] ? 0x3fffu : 0x7ffffu;
+        *sites[i] |= ((u32)off & mask) << 5;
+    }
+}
+
+static void emit_popf(const Insn *in) {
+    int sz = in->sz;
+    Addr a = {.base = 4};
+    ldst(1, sz, S0, a);
+    if (sz == 2 || tr_single_step || (tr_cpl != 0 && tr_cpl != 3)) {
+        add_imm(!tr_compat, 0, 0, S1, 4, (u32)sz);
+        movimm(S2, (u64)sz);
+        svc(SVC_POPF);
+        return;
+    }
+
+    // EL0 fast path: avoids SVC_POPF trap unless TF=1, IOPL/NT/AC/ID (or CPL=3 IF) changes,
+    // or CPL=0 opens IF while an interrupt is waiting. Keeps S0 and RSP unmodified until commit.
+    u32 *slow_sites[4];
+    u8 slow_kind[4]; // 0 = cbz/cbnz (19-bit), 1 = tbz/tbnz (14-bit)
+    int nslow = 0;
+
+    slow_sites[nslow] = tr_cc;
+    slow_kind[nslow++] = 1;
+    tbz(1, S0, 8, 0); // TF (bit 8) set -> slow
+
+    ldst(1, 8, S3, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, rflags_sys)});
+    logic_reg(1, 2, 0, S1, S0, S3);
+    movimm(S2, tr_cpl == 0 ? 0x247000ULL : 0x247200ULL);
+    logic_reg(1, 0, 0, S1, S1, S2);
+    slow_sites[nslow] = tr_cc;
+    slow_kind[nslow++] = 0;
+    cbz(1, 1, S1, 0);
+
+    if (tr_cpl == 0) {
+        logic_reg(1, 0, 1, S1, S0, S3); // (S0 & ~rflags_sys): bit 9 set iff IF opens 0 -> 1
+        if (!tr_hybrid) {
+            slow_sites[nslow] = tr_cc;
+            slow_kind[nslow++] = 1;
+            tbz(1, S1, 9, 0);
+        } else {
+            u32 *no_open = tr_cc;
+            tbz(0, S1, 9, 0);
+            ldst(1, 4, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, irq_pending)});
+            ldst(1, 4, S2, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, irq_line)});
+            logic_sh(0, 1, 0, S1, S1, S2, 0, 0);
+            movimm(S2, __builtin_offsetof(EngineCtx, hybrid_fast_irr_prio));
+            add_reg(1, 0, 0, S2, CTX, S2, 0);
+            E(0x88DFFC00u | (u32)S2 << 5 | (u32)S2); // ldar wS2, [xS2]
+            ldst(1, 4, S4, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, apic_tpr)});
+            and_imm_w(S4, S4, 0xf0);
+            add_reg(0, 1, 0, S4, S4, S2, 0); // bit 31 set iff hybrid_fast_irr_prio > (apic_tpr & 0xf0)
+            lsr_imm(0, S2, S4, 31);
+            logic_sh(0, 1, 0, S1, S1, S2, 0, 0);
+            slow_sites[nslow] = tr_cc;
+            slow_kind[nslow++] = 0;
+            cbz(1, 0, S1, 0);
+            *no_open |= ((u32)(tr_cc - no_open) & 0x3fffu) << 5;
+        }
+        ubfx(1, S1, S0, 9, 1);
+        bfi(1, S3, S1, 9, 1);
+        ldst(0, 8, S3, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, rflags_sys)});
+    }
+
+    // Update DF (+1 / -1), lazy PF/AF, and ARM64 NZCV to match Monitor rflags_set().
+    ubfx(1, S1, S0, 10, 1);
+    movimm(S2, 1);
+    lsl_imm(1, S1, S1, 1);
+    add_reg(1, 1, 0, S1, S2, S1, 0);
+    ldst(0, 8, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, df)});
+
+    ubfx(0, PFR, S0, 2, 1);
+    movimm(S1, 1);
+    logic_reg(0, 2, 0, PFR, PFR, S1);
+    and_imm_w(S1, S0, 0x10);
+    logic_reg(1, 2, 0, AFR, PFR, S1);
+
+    ubfx(0, S1, S0, 7, 1);
+    lsl_imm(0, S2, S1, 31);
+    ubfx(0, S1, S0, 6, 1);
+    logic_sh(0, 1, 0, S2, S2, S1, 0, 30);
+    ubfx(0, S1, S0, 0, 1);
+    movimm(S3, 1);
+    logic_reg(0, 2, 0, S1, S1, S3);
+    logic_sh(0, 1, 0, S2, S2, S1, 0, 29);
+    ubfx(0, S1, S0, 11, 1);
+    logic_sh(0, 1, 0, S2, S2, S1, 0, 28);
+    msr_nzcv(S2);
+
+    add_imm(!tr_compat, 0, 0, 4, 4, (u32)sz);
+    u32 *done = tr_cc;
+    b_rel(0);
+
+    u32 *slow = tr_cc;
+    patch_cond_branches(slow_sites, slow_kind, nslow, slow);
+    add_imm(!tr_compat, 0, 0, S1, 4, (u32)sz);
+    movimm(S2, (u64)sz);
+    svc(SVC_POPF);
+    *done |= (u32)(tr_cc - done) & 0x3ffffffu;
+}
+
+// EL0 fast path for 32-bit ES/DS/FS/GS loads:
+// - At CPL=0: validates live GDT entries and handles null FS/GS inline without touching NZCV/ESP before fault checks.
+// - At CPL=3: handles null FS/GS inline; non-null selectors trap to EL1 because User View unmaps U=0 supervisor GDT pages.
+void emit_mov_seg_el0(const Insn *in) {
+    int sr = in->sub;
+    if (!in->pop_seg && in->to_reg) {
+        Addr from = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + sr * 2};
+        ldst(1, 2, S0, from);
+        if (in->rm_reg)
+            gpr_write(in->rm, in->sz == 2 ? 2 : in->sz, false, S0);
+        else
+            ldst(0, 2, S0, addr_prepare(in, 2));
+        return;
+    }
+    if (in->pop_seg) {
+        Addr a = {.base = 4};
+        ldst(1, in->sz, S1, a);
+    } else if (in->rm_reg) {
+        mov_reg(1, S1, in->rm);
+    } else {
+        ldst(1, 2, S1, addr_prepare(in, 2));
+    }
+
+    bool compat_ok = tr_compat && !tr_single_step && (sr == 0 || sr == 3 || sr == 4 || sr == 5);
+    if (!compat_ok || (tr_cpl != 0 && !(tr_cpl == 3 && sr >= 4))) {
+        movimm(S0, (u64)sr | (in->pop_seg ? ((u64)in->sz << 8) : 0ULL));
+        svc(SVC_MOV_SEG_WRITE);
+        return;
+    }
+
+    ubfx(0, S1, S1, 0, 16);
+    u32 bit = 1u << (u32)sr;
+    if (tr_cpl == 3) {
+        // User View (CPL=3): only null FS/GS (TI=0, idx=0) can execute without reading U=0 GDT.
+        lsr_imm(0, S0, S1, 2);
+        u32 *not_null = tr_cc;
+        cbz(1, 0, S0, 0); // cbnz wS0, slow
+        ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        movimm(S4, ~((u64)bit | ((u64)bit << 8)));
+        logic_reg(0, 0, 0, S0, S0, S4);
+        ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        ldst(0, 2, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + (i64)sr * 2});
+        mov_reg(1, sr == 4 ? R_FS : R_GS, XZR);
+        if (in->pop_seg)
+            add_imm(0, 0, 0, 4, 4, (u32)in->sz);
+        u32 *done = tr_cc;
+        b_rel(0);
+        *not_null |= ((u32)(tr_cc - not_null) & 0x7ffffu) << 5;
+        movimm(S0, (u64)sr | (in->pop_seg ? ((u64)in->sz << 8) : 0ULL));
+        svc(SVC_MOV_SEG_WRITE);
+        *done |= (u32)(tr_cc - done) & 0x3ffffffu;
+        return;
+    }
+
+    u32 *slow_sites[6];
+    u8 slow_kind[6];
+    int nslow = 0;
+
+    // CPL=0: LDT selectors go to monitor; FS/GS null selectors (TI=0, idx=0) run inline; DS/ES null go to monitor.
+    slow_sites[nslow] = tr_cc;
+    slow_kind[nslow++] = 1;
+    tbz(1, S1, 2, 0); // tbnz wS1, #2 (LDT)
+
+    lsr_imm(0, S0, S1, 3);
+    u32 *null_fast = NULL;
+    if (sr >= 4) {
+        null_fast = tr_cc;
+        cbz(0, 0, S0, 0); // cbz wS0 (null FS/GS fast path)
+    } else {
+        slow_sites[nslow] = tr_cc;
+        slow_kind[nslow++] = 0;
+        cbz(0, 0, S0, 0); // cbz wS0 (null DS/ES -> slow)
+    }
+
+    lsl_imm(0, S0, S0, 3);
+    add_imm(0, 0, 0, S3, S0, 7);
+    ldst(1, 4, S2, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, gdtr_limit)});
+    add_reg(1, 1, 0, S3, S2, S3, 0);
+    slow_sites[nslow] = tr_cc;
+    slow_kind[nslow++] = 1;
+    tbz(1, S3, 63, 0); // tbnz xS3, #63 (idx + 7 > gdtr_limit)
+
+    ldst(1, 8, S2, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, gdtr_base)});
+    ldst(1, 8, S2, (Addr){.base = S2, .index = S0, .reg_form = true});
+
+    // Require P=1 (bit47), S=1 (bit44), Code=0 (bit43), ExpandDown=0 (bit42).
+    ubfx(1, S0, S2, 40, 8);
+    movimm(S4, 0x9cu);
+    logic_reg(0, 0, 0, S3, S0, S4);
+    movimm(S4, 0x90u);
+    logic_reg(0, 2, 0, S3, S3, S4);
+    slow_sites[nslow] = tr_cc;
+    slow_kind[nslow++] = 0;
+    cbz(1, 0, S3, 0);
+
+    // CPL=0 allows DPL == 3 (all RPL) or DPL == 0 && RPL == 0 (kernel seg such as FS=0x30).
+    ubfx(0, S3, S0, 5, 2);
+    movimm(S4, 3);
+    logic_reg(0, 2, 0, S4, S3, S4);
+    u32 *dpl_is_3 = tr_cc;
+    cbz(0, 0, S4, 0);
+    and_imm_w(S4, S1, 3);
+    logic_reg(0, 1, 0, S4, S3, S4);
+    slow_sites[nslow] = tr_cc;
+    slow_kind[nslow++] = 0;
+    cbz(1, 0, S4, 0);
+    *dpl_is_3 |= ((u32)(tr_cc - dpl_is_3) & 0x7ffffu) << 5;
+
+    if (sr < 4) {
+        // ES/DS require flat base=0 and 4 GiB limit (G=1, limit=0xFFFFF).
+        movimm(S4, 0xFF8F00FFFFFFFFFFULL);
+        logic_reg(1, 0, 0, S0, S2, S4);
+        movimm(S4, 0x008F00000000FFFFULL);
+        logic_reg(1, 2, 0, S0, S0, S4);
+        slow_sites[nslow] = tr_cc;
+        slow_kind[nslow++] = 0;
+        cbz(1, 1, S0, 0);
+    }
+
+    // Update seg_bad, seg_sel[sr], FS/GS hidden base, and optional pop stack advance.
+    ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+    movimm(S4, ~((u64)bit | ((u64)bit << 8)));
+    logic_reg(0, 0, 0, S0, S0, S4);
+    u32 *skip_bad = tr_cc;
+    cbz(1, 0, S3, 0); // dpl == 3 -> user & kernel both eligible
+    movimm(S4, (u64)bit);
+    logic_reg(0, 1, 0, S0, S0, S4);
+    *skip_bad |= ((u32)(tr_cc - skip_bad) & 0x7ffffu) << 5;
+    ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+
+    ldst(0, 2, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + (i64)sr * 2});
+    if (sr >= 4) {
+        ubfx(1, S0, S2, 16, 24);
+        lsr_imm(1, S2, S2, 56);
+        bfi(1, S0, S2, 24, 8);
+        mov_reg(1, sr == 4 ? R_FS : R_GS, S0);
+    }
+    if (in->pop_seg)
+        add_imm(0, 0, 0, 4, 4, (u32)in->sz);
+    u32 *done = tr_cc;
+    b_rel(0);
+
+    u32 *null_done = NULL;
+    if (null_fast) {
+        *null_fast |= ((u32)(tr_cc - null_fast) & 0x7ffffu) << 5;
+        ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        movimm(S4, ~((u64)bit | ((u64)bit << 8)));
+        logic_reg(0, 0, 0, S0, S0, S4);
+        ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        ldst(0, 2, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + (i64)sr * 2});
+        mov_reg(1, sr == 4 ? R_FS : R_GS, XZR);
+        if (in->pop_seg)
+            add_imm(0, 0, 0, 4, 4, (u32)in->sz);
+        null_done = tr_cc;
+        b_rel(0);
+    }
+
+    u32 *slow = tr_cc;
+    patch_cond_branches(slow_sites, slow_kind, nslow, slow);
+    movimm(S0, (u64)sr | (in->pop_seg ? ((u64)in->sz << 8) : 0ULL));
+    svc(SVC_MOV_SEG_WRITE);
+    *done |= (u32)(tr_cc - done) & 0x3ffffffu;
+    if (null_done)
+        *null_done |= (u32)(tr_cc - null_done) & 0x3ffffffu;
 }
 
 void emit_int(const Insn *in, int live) {
@@ -2385,6 +2853,8 @@ void emit_int(const Insn *in, int live) {
     int sz = in->sz;
     switch (in->op) {
         case OP_NOP:
+            if (in->sub == 1)
+                E(0xD503203Fu); // yield (for x86 F3 90 PAUSE)
             break;
         case OP_ALU:
             emit_alu(in, live);
@@ -2443,29 +2913,24 @@ void emit_int(const Insn *in, int live) {
             else
                 E(0x78000C00u | ((u32)-2 & 0x1ff) << 12 | 4 << 5 | S0);
             break;
-        case OP_POPF: {
-            Addr a = {.base = 4};
-            ldst(1, sz, S0, a);
-            add_imm(1, 0, 0, S1, 4, sz);
-            movimm(S2, (u64)sz);
-            svc(SVC_POPF);
+        case OP_POPF:
+            emit_popf(in);
             break;
-        }
         case OP_ENTER: {
             // All stores go below rsp through a scratch pointer; registers change only after the last one.
             int level = in->sub, size = (int)in->imm;
             Addr a = {.base = S0};
-            add_imm(1, 1, 0, S0, 4, sz);
+            add_imm(!tr_compat, 1, 0, S0, 4, sz);
             ldst(0, sz, 5, a);
             mov_reg(1, S3, S0);
             for (int i = 1; i < level; i++) {
                 Addr prev = {.base = 5, .imm = -(i64)i * sz};
                 ldst(1, sz, S1, prev);
-                add_imm(1, 1, 0, S0, S0, sz);
+                add_imm(!tr_compat, 1, 0, S0, S0, sz);
                 ldst(0, sz, S1, a);
             }
             if (level) {
-                add_imm(1, 1, 0, S0, S0, sz);
+                add_imm(!tr_compat, 1, 0, S0, S0, sz);
                 ldst(0, sz, S3, a);
             }
             movimm(S2, (u64)size);
@@ -2505,6 +2970,8 @@ void emit_int(const Insn *in, int live) {
         case OP_BSF:
         case OP_BSR:
         case OP_POPCNT:
+            // Early Windows boot needs kernel bit scans. emit_bitscan uses
+            // scalar CNT or integer SWAR for hybrid CPL 0, even with CR0.TS.
             emit_bitscan(in, live);
             break;
         case OP_TZCNT:
@@ -2522,16 +2989,24 @@ void emit_int(const Insn *in, int live) {
                 int src = in->rm_reg ? in->rm : S0;
                 if (!(live & (F_C | F_Z))) {
                     if (in->op == OP_TZCNT) {
-                        rbit(sf, in->reg, src);
-                        clz(sf, in->reg, in->reg);
+                        if (tr_has_isa_cssc) {
+                            ctz(sf, in->reg, src);
+                        } else {
+                            rbit(sf, in->reg, src);
+                            clz(sf, in->reg, in->reg);
+                        }
                     } else {
                         clz(sf, in->reg, src);
                     }
                     break;
                 }
                 if (in->op == OP_TZCNT) {
-                    rbit(sf, S2, src);
-                    clz(sf, S2, S2);
+                    if (tr_has_isa_cssc) {
+                        ctz(sf, S2, src);
+                    } else {
+                        rbit(sf, S2, src);
+                        clz(sf, S2, S2);
+                    }
                 } else {
                     clz(sf, S2, src);
                 }
@@ -2552,8 +3027,12 @@ void emit_int(const Insn *in, int live) {
             if (in->op == OP_TZCNT) {
                 movimm(S2, 1ULL << (sz * 8));
                 logic_reg(1, 1, 0, S2, S1, S2);
-                rbit(1, S2, S2);
-                clz(1, S2, S2);
+                if (tr_has_isa_cssc) {
+                    ctz(1, S2, S2);
+                } else {
+                    rbit(1, S2, S2);
+                    clz(1, S2, S2);
+                }
             } else {
                 clz(1, S2, S1);
                 add_imm(1, 1, 0, S2, S2, 64 - sz * 8);
@@ -2679,6 +3158,15 @@ void emit_int(const Insn *in, int live) {
                 E(0x38606800u | S0 << 16 | 3 << 5 | S0); // ldrb w16, [x3, x16]
             bfi(1, 0, S0, 0, 8);
             break;
+        case OP_AAD:
+            ubfx(0, S0, 0, 8, 8);
+            movimm(S1, (u64)(u8)in->imm);
+            ubfx(0, S2, 0, 0, 8);
+            E(0x1B000000u | (u32)S1 << 16 | (u32)S2 << 10 | (u32)S0 << 5 | (u32)S0); // madd wS0, wS0, wS1, wS2
+            ubfx(0, S0, S0, 0, 8);
+            bfi(1, 0, S0, 0, 16);
+            alu_flags(ALU_OR, 1, live, S0, S0, S0);
+            break;
         case OP_CRC32: {
             int width = in->srcsz ? in->srcsz : sz, src = S0;
             if (in->rm_reg)
@@ -2720,54 +3208,35 @@ void emit_int(const Insn *in, int live) {
             break;
         case OP_PREFETCH:
             break; // prefetch never faults
-        case OP_VERW:
-            if (live & F_Z) { // the monitor checks the descriptor and sets ZF
-                if (in->rm_reg)
-                    mov_reg(1, S0, in->rm);
-                else
-                    ldst(1, 2, S0, addr_prepare(in, 2));
-                svc(in->sub ? SVC_VERW : SVC_VERR);
-                break;
-            }
-            // Unread ZF, as in Linux's CLEAR_CPU_BUFFERS: only the selector load is visible. shortcut: no #GP for a null selector at CPL 3
-            if (!in->rm_reg)
-                ldst(1, 2, XZR, addr_prepare(in, 2));
-            break;
-        case OP_RDRAND: // the monitor hands out the host's random numbers, sets CF and clears the other flags
-            svc(SVC_RDRAND);
-            gpr_write(in->rm, in->sz, false, S0);
-            break;
-        case OP_XSETBV: // the monitor checks CR4, CPL, ECX and the value
-            mov_reg(0, S0, 1);
-            mov_reg(0, S1, 0);
-            bfi(1, S1, 2, 32, 32);
-            svc(SVC_XSETBV);
-            break;
-        case OP_FSGSBASE: {
-            // CR4.FSGSBASE is read at run time, so one block serves before and after the kernel sets it. SVC_UD hands the #UD to TCG
-            int base = in->sub & 1 ? R_GS : R_FS;
-            if (tr_compat) {
-                emit_ud();
-                break;
-            }
-            ldst(1, 8, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr4)});
-            tbz(1, S0, 16, 2);
-            emit_ud();
-            if (in->sub < 2) {
-                gpr_write(in->rm, in->sz, false, base);
-            } else if (in->sz == 8) {
-                sbfx(1, S0, in->rm, 0, 48);
-                logic_reg(1, 2, 0, S0, S0, in->rm);
-                cbz(0, 1, S0, 2);
-                svc(SVC_GP0); // not canonical
-                mov_reg(1, base, in->rm);
-            } else
-                mov_reg(0, base, in->rm);
-            break;
-        }
         case OP_CLFLUSH: {
             Addr a = addr_prepare(in, 1);
             ldst(1, 1, XZR, a); // probes the page as x86 does. shortcut: no cache maintenance, fine while all RAM is coherent
+            break;
+        }
+        case OP_FSGSBASE: {
+            // Inline EL0 RDFSBASE / RDGSBASE / WRFSBASE / WRGSBASE (never touches NZCV flags!).
+            // Dynamically checks CR4.FSGSBASE (bit 16) from EngineCtx so runtime CR4 toggles are exact.
+            E(0xF9400000u | (u32)(CTX_CR4_OFFSET / 8) << 10 | CTX << 5 | S0); // ldr xS0, [CTX, #cr4]
+            tbz(1, S0, 16, 2); // if CR4.FSGSBASE == 1, skip svc(SVC_UD)
+            svc(SVC_UD);
+            int sr = (in->sub & 1) ? R_GS : R_FS;
+            int sf = (in->sz == 8) ? 1 : 0;
+            if (in->sub < 2) {
+                // RDFSBASE / RDGSBASE: 32-bit form zero-extends into 64-bit guest GPR automatically.
+                mov_reg(sf, in->rm, sr);
+            } else if (!sf) {
+                // 32-bit WRFSBASE / WRGSBASE: zero-extended 32-bit value is always 48-bit canonical.
+                mov_reg(0, sr, in->rm);
+            } else {
+                // 64-bit WRFSBASE / WRGSBASE: enforce 48-bit canonical address without clobbering NZCV.
+                // xRm is canonical iff ((i64)xRm >> 47) is 0 or -1  <=>  (((xRm >> 47) + 1) >> 1) == 0.
+                asr_imm(1, S0, in->rm, 47);
+                add_imm(1, 0, 0, S0, S0, 1);
+                ubfx(1, S0, S0, 1, 63);
+                cbz(0, 1, S0, 2); // canonical -> skip svc(SVC_GP0)
+                svc(SVC_GP0);
+                mov_reg(1, sr, in->rm);
+            }
             break;
         }
         default:

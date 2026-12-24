@@ -49,6 +49,15 @@ typedef struct {
 
 void tr_init(const TrConfig *config);
 
+// Per-vCPU paging mode bits for host instruction-fetch walks and block keying (thread-local on the calling vCPU thread).
+#define TR_WALK_LEGACY32 (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)
+#define TR_WALK_PAE      (1U << 1) // CR4.PAE == 1
+#define TR_WALK_PSE      (1U << 2) // CR4.PSE == 1
+#define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
+#define TR_WALK_AVX      (1U << 5) // Requesting vCPU has CR4.OSXSAVE and XCR0.SSE+YMM
+#define TR_WALK_FP_TRAP  (1U << 4) // (CR0 & (CR0_TS | CR0_EM)) != 0 (0xC)
+void tr_set_walk_mode(uint32_t flags);
+
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single);
@@ -76,8 +85,6 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key);
 
 // Installs a lookup entry in the view's indirect-branch table.
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
-// Records a translation in the block index the monitor reads. frame0/frame1: GPA, or ~0 for none.
-void tr_blkidx_note(int key, uint64_t rip, uint64_t arm, uint64_t frame0, uint64_t frame1);
 
 // Invalidates every block translated from a guest frame, in all views. Returns the count. why: a KILL_ value.
 int tr_invalidate_frame(uint64_t gpa, uint32_t why);
@@ -106,6 +113,7 @@ typedef struct {
     uint64_t invalidated;
     uint64_t translate_ns;
     uint64_t killed[KILL_KINDS], killed_unmoved[KILL_KINDS], kill_calls[KILL_KINDS];
+    uint64_t map_rebuilds;
     // Cold blocks at a rip and frame some earlier block already covers, live in another view or dead with the frame unchanged:
     // what translations keyed by frame would have saved. Looks at only the first few blocks on the frame, so these are lower bounds.
     uint64_t again_live, again_dead, reused, call_tails, jump_tails;

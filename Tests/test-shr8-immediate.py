@@ -169,7 +169,7 @@ def prepare(engine,work,bits=8):
     helpers='\n\n'.join(function(monitor,n) for n in ['cur_nzcv','helper_flags','helper_keep_flags','count_shift_helper','h_shift'])
     fixture=FIXTURE.replace('@HELPERS@',helpers).replace('@BITS@',str(bits))
     work.mkdir(exist_ok=False);target=work/'input';(target/'include').mkdir(parents=True)
-    names=['x86_decode.c','tr_internal.h','include/engine_abi.h','include/translator.h','include/note-rescan-profile.h']
+    names=['x86_decode.c','tr_internal.h','include/engine_abi.h','include/translator.h']
     for n in names:(target/n).write_bytes((src/n).read_bytes())
     (target/'emit_int-baseline.c').write_text(baseline);(target/'emit_int-candidate.c').write_text(candidate)
     (work/'shr8-immediate.c').write_text(fixture)
