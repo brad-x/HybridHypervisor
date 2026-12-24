@@ -2204,6 +2204,17 @@ static u32 asid_switch(View *v) {
     return (u32)(a & ASID8_MASK);
 }
 static inline u64 view_ttbr0(View *v, u32 asid) { return (v->ttbr0 & ~(0xFFFFULL << 48)) | (u64)asid << 48; }
+// TTBR0 carries the ASID and TTBR1 the kernel half, and two writes can't change both at once. In between, a speculative walk
+// would cache the old view's kernel half under the new ASID (or the reverse), where no invalidation of either view finds it.
+// So the change goes through ASID 0, which no view ever runs.
+static inline void view_load_ttbrs(View *v, u32 asid) {
+    WSR(ttbr0_el1, view_ttbr0(v, 0));
+    __asm__ volatile("isb");
+    WSR(ttbr1_el1, v->ttbr1);
+    __asm__ volatile("isb");
+    WSR(ttbr0_el1, view_ttbr0(v, asid));
+    __asm__ volatile("isb");
+}
 
 static void view_activate_core(View *v) {
     View *old = view_current();
@@ -2230,10 +2241,7 @@ static void view_activate_core(View *v) {
     u32 vi = (u32)(v - views);
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
-    WSR(ttbr0_el1, view_ttbr0(v, asid));
-    if (old->ttbr1 != v->ttbr1)
-        WSR(ttbr1_el1, v->ttbr1);
-    __asm__ volatile("isb");
+    view_load_ttbrs(v, asid);
 }
 
 // Fast ring switch between already-pinned same-CR3 kernel/user views (skipping FEX checks on legacy32 & redundant TTBR1 writes).
@@ -2257,10 +2265,7 @@ static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi,
     c->x[R_HASH] = v->hash_va;
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
-    WSR(ttbr0_el1, view_ttbr0(v, asid));
-    if (__builtin_expect(old->ttbr1 != v->ttbr1, 0))
-        WSR(ttbr1_el1, v->ttbr1);
-    __asm__ volatile("isb");
+    view_load_ttbrs(v, asid);
     if (!(mode & 8u))
         fex_l1_sync_view(vi, mode);
 }
@@ -10240,9 +10245,7 @@ void mon_init(void) {
     c->rs_top = view_rs_top(c->view);
     c->x[R_HASH] = v->hash_va;
     c->x[R_CTX] = (u64)c;
-    WSR(ttbr0_el1, view_ttbr0(v, asid_switch(v)));
-    WSR(ttbr1_el1, v->ttbr1);
-    __asm__ volatile("isb");
+    view_load_ttbrs(v, asid_switch(v));
     mxcsr_apply(c->hybrid ? c->resume_mxcsr : 0x1F80);
     if (!cpu_index()) {
         // Measure the FPCR and ISA extensions Hypervisor actually exposes, not the host model.
