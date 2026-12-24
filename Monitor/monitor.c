@@ -653,6 +653,12 @@ typedef struct {
 static u32 *const mirror_head = (u32 *)PRIV(MIRROR_HEAD_OFF);
 static u32 *const rmap_head = (u32 *)PRIV(RMAP_HEAD_OFF);
 static RmapNode *const rmap_nodes = (RmapNode *)PRIV(RMAP_NODES_OFF);
+static u32 *const rmap_slot = (u32 *)PRIV(OFF_RMAP_SLOT);
+static u32 *const rmap_prev = (u32 *)PRIV(OFF_RMAP_PREV);
+static u32 *const rmap_frame = (u32 *)PRIV(OFF_RMAP_FRAME);
+_Static_assert(OFF_RMAP_SLOT + SHADOW_POOL_BYTES / 8 * 4 <= OFF_RMAP_PREV, "rmap slot index overflows");
+_Static_assert(OFF_RMAP_PREV + RMAP_NODES * 4 <= OFF_RMAP_FRAME, "rmap prev overflows");
+_Static_assert(OFF_RMAP_FRAME + RMAP_NODES * 4 <= PRIV_SIZE, "rmap frames run past private memory");
 static u32 *const rmap2m_head = (u32 *)PRIV(RMAP2M_HEAD_OFF);
 static RmapNode *const rmap2m_nodes = (RmapNode *)PRIV(RMAP2M_NODES_OFF);
 static u8 *const page_info = (u8 *)PRIV(OFF_PAGEINFO);
@@ -1200,6 +1206,7 @@ static u32 rmap_node_alloc_try(void) {
 static void rmap_node_free(u32 node) {
     if (!node)
         return;
+    rmap_frame[node] = 0;
     if (rmap_slab_enabled()) {
         if (me->rmap_slab_cnt < RMAP_SLAB_CAP) {
             me->rmap_slab[me->rmap_slab_cnt++] = node;
@@ -1227,8 +1234,14 @@ static inline void rmap_insert_node(u64 gpa, u64 *pte, u32 node) {
     u32 fr = (u32)(gpa >> 12);
     rmap_nodes[node].pte = (u32)(((u64)pte - POOL_VA) >> 3);
     rmap_lock_acquire(rmap_lock_bucket(fr));
-    rmap_nodes[node].next = rmap_head[fr];
+    u32 head = rmap_head[fr];
+    rmap_nodes[node].next = head;
+    rmap_prev[node] = 0;
+    if (head)
+        rmap_prev[head] = node;
     rmap_head[fr] = node;
+    rmap_frame[node] = fr + 1;
+    rmap_slot[rmap_nodes[node].pte] = node;
     rmap_lock_release();
 }
 
@@ -1245,15 +1258,33 @@ static void rmap_remove(u64 gpa, u64 *pte) {
     u32 fr = (u32)(gpa >> 12), want = (u32)(((u64)pte - POOL_VA) >> 3);
     u32 dead = 0;
     rmap_lock_acquire(rmap_lock_bucket(fr));
-    u32 *link = &rmap_head[fr];
-    while (*link) {
-        RmapNode *n = &rmap_nodes[*link];
-        if (n->pte == want) {
-            dead = *link;
-            *link = n->next;
-            break;
+    u32 node = rmap_slot[want];
+    if (node && rmap_nodes[node].pte == want && rmap_frame[node] == fr + 1) { // the slot's node, live in this frame's chain
+        u32 prev = rmap_prev[node], next = rmap_nodes[node].next;
+        if (prev)
+            rmap_nodes[prev].next = next;
+        else
+            rmap_head[fr] = next;
+        if (next)
+            rmap_prev[next] = prev;
+        rmap_slot[want] = 0;
+        dead = node;
+    } else { // the index is only a hint: the chain decides
+        u32 *link = &rmap_head[fr], before = 0;
+        while (*link) {
+            RmapNode *n = &rmap_nodes[*link];
+            if (n->pte == want) {
+                dead = *link;
+                *link = n->next;
+                if (n->next)
+                    rmap_prev[n->next] = before;
+                if (rmap_slot[want] == dead)
+                    rmap_slot[want] = 0;
+                break;
+            }
+            before = *link;
+            link = &n->next;
         }
-        link = &n->next;
     }
     rmap_lock_release();
     if (dead)
@@ -1355,6 +1386,9 @@ static void write_protect_frame(u64 gpa) {
         RmapNode *n = &rmap_nodes[it];
         u64 *pte = rmap_pte(n->pte);
         u32 next = n->next;
+        if (rmap_slot[n->pte] == it)
+            rmap_slot[n->pte] = 0;
+        rmap_frame[it] = 0;
         n->next = rmap_free;
         rmap_free = it;
         rmap_free_count++;

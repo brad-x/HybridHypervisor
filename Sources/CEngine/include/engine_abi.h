@@ -88,6 +88,11 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
 #define OFF_BLOCKS2 (1660ULL << 20) // 32 MB (1660..1692 MB)
 #define OFF_PCMAP2 (1692ULL << 20) // 128 MB (1692..1820 MB < 2048 MB PRIV_SIZE)
+// The rmap's indexes, EL1 rw, so that dropping one mapping finds its node instead of walking the frame's chain:
+// the node per shadow pool slot, then the previous node and frame + 1 (0: free) per node.
+#define OFF_RMAP_SLOT (1824ULL << 20) // 1824..1952 MB
+#define OFF_RMAP_PREV (1952ULL << 20) // 1952..1984 MB
+#define OFF_RMAP_FRAME (1984ULL << 20) // 1984..2016 MB
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
@@ -190,7 +195,7 @@ _Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_HASH, "part 0 pcmap runs past OFF_
 _Static_assert(OFF_RSTACKS + MAX_VCPUS * MAX_VIEWS * (32ULL << 10) <= OFF_STUBS2, "return stacks run past OFF_STUBS2");
 _Static_assert(OFF_STUBS2_HI + (2ULL << 20) <= OFF_BLOCKS2, "part 1 code cache + high stubs run past OFF_BLOCKS2");
 _Static_assert(OFF_BLOCKS2 + BLOCKS_MAX_PRIV * 32ULL <= OFF_PCMAP2, "part 1 blocks run past OFF_PCMAP2");
-_Static_assert(OFF_PCMAP2 + PCMAP_BYTES <= PRIV_SIZE, "part 1 pcmap runs past PRIV_SIZE");
+_Static_assert(OFF_PCMAP2 + PCMAP_BYTES <= OFF_RMAP_SLOT, "part 1 pcmap runs past OFF_RMAP_SLOT");
 
 // RAM alias, EL1 only: x86 GPA + RAM_ALIAS_VA reaches guest RAM for the monitor's walker.
 #define RAM_ALIAS_VA 0xF10000000000ULL
