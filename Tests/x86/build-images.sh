@@ -20,6 +20,10 @@ for prog in t_sanity t_smc t_callret t_rep t_x87 t_x87_loads t_shr16 t_sse_scala
     clang "${flags[@]}" -c "$here/$prog.c" -o "$out/$prog.o"
     link "$prog" "$out/$prog.o" "$out/flatlibc.o"
 done
+clang "${flags[@]}" -mavx2 -O1 -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/t_vector_results.c" -o "$out/t_vector_results.o"
+link t_vector_results "$out/t_vector_results.o" "$out/flatlibc.o"
+clang "${flags[@]}" -mavx2 -O1 -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/t_conversions.c" -o "$out/t_conversions.o"
+link t_conversions "$out/t_conversions.o" "$out/flatlibc.o"
 clang -target x86_64-apple-macos11 -O1 "$here/flatrun.c" -o "$out/flatrun"
 
 # The same algorithms at every optimisation level. flags already holds -O2; a later -O wins.

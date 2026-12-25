@@ -2283,8 +2283,8 @@ static void emit_vcmp_mask(int d, int n, int s, int pred, bool isd) {
             return;
         case 8:
             RRR(eq, T0, n, s);
+            RRR(eq, T1, s, s); // before d is written: it may be s
             RRR(eq, d, n, n);
-            RRR(eq, T1, s, s);
             VANDQ(d, d, T1);
             RR(0x6E205800u, d, d);
             VORRQ(d, d, T0);
@@ -2295,8 +2295,8 @@ static void emit_vcmp_mask(int d, int n, int s, int pred, bool isd) {
         case 12:
             RRR(eq, T0, n, s);
             RR(0x6E205800u, T0, T0);
-            RRR(eq, d, n, n);
             RRR(eq, T1, s, s);
+            RRR(eq, d, n, n);
             VANDQ(d, d, T1);
             VANDQ(d, d, T0);
             return;
