@@ -22,6 +22,8 @@ for prog in t_sanity t_smc t_callret t_rep t_x87 t_x87_loads t_shr16 t_sse_scala
 done
 clang "${flags[@]}" -mavx2 -O1 -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/t_vector_results.c" -o "$out/t_vector_results.o"
 link t_vector_results "$out/t_vector_results.o" "$out/flatlibc.o"
+clang "${flags[@]}" -mavx2 -O1 -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/t_conversions.c" -o "$out/t_conversions.o"
+link t_conversions "$out/t_conversions.o" "$out/flatlibc.o"
 clang -target x86_64-apple-macos11 -O1 "$here/flatrun.c" -o "$out/flatrun"
 
 # The same algorithms at every optimisation level. flags already holds -O2; a later -O wins.
@@ -31,6 +33,8 @@ for level in 0 1 2 3 s; do
 done
 clang "${flags[@]}" -mssse3 -O3 -c "$here/t_corpus.c" -o "$out/t_corpus_ssse3.o"
 link t_corpus_ssse3 "$out/t_corpus_ssse3.o" "$out/flatlibc.o"
+clang "${flags[@]}" -march=haswell -O2 -c "$here/t_vex.c" -o "$out/t_vex.o"
+link t_vex "$out/t_vex.o" "$out/flatlibc.o"
 
 # QEMU's test-i386 in 64-bit mode.
 qemu_tests=${VIM_QEMU_SOURCE:?set VIM_QEMU_SOURCE to the vendored QEMU source}/tests/tcg/i386

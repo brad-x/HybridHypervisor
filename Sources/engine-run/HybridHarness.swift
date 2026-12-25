@@ -261,7 +261,8 @@ final class HybridHarness {
             has_interrupt_waiting: { _ in HybridHarness.current!.pendingVector },
             wait_for_interrupt: { _, _ in false },
             apic_eoi: { _, _ in },
-            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) }, apic_tpr: nil, vmport: nil, apic_fast_ipi_wake: nil)
+            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) }, apic_tpr: nil, vmport: nil,
+            apic_fast_ipi_wake: nil)
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }
@@ -330,11 +331,15 @@ final class HybridHarness {
                 engine_tally_write(handle)
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
-                    "unknown opcode", "x87 with an exception unmasked or pending", "hlt", "far return", "rdmsr 0x1b",
-                    "wrmsr 0x277", "mmio form", "unsupported 0F 01 register form", "BCD adjust"
+                    "unknown opcode", "x87: fcos", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
+                    "mmio form", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
                     FileHandle.standardError.write(Data("tally lacks \(reason)\n".utf8))
+                    return 6
+                }
+                if tally.contains("popcnt") {
+                    FileHandle.standardError.write(Data("unexpected kernel bit-scan fallback\n".utf8))
                     return 6
                 }
                 if ProcessInfo.processInfo.environment["LC_HVDBT_NO_SHARE"] != "1",
