@@ -245,6 +245,23 @@ static void fp_arith(const Insn *in, FpOp op) {
     }
 }
 
+// x86 MIN and MAX return the second operand when either is a NaN or both are zero: a < b ? a : b. FMIN and FMAX do so only with FPCR.AH,
+// which hosts without FEAT_AFP (an M2, for one) ignore. Those compare and select instead.
+static void fp_minmax(const Insn *in, bool is_max) {
+    if (tr_fpcr_merges_scalar) {
+        fp_arith(in, is_max ? fp_max : fp_min);
+        return;
+    }
+    int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
+    int s = src_op(in, kind, true), d = in->reg;
+    bool isd = kind == 3 || (kind == 4 && in->pfx == 0x66);
+    emit_minmax_select(V_S1, d, s, kind != 4, isd, is_max);
+    if (kind == 4)
+        vmov(d, V_S1);
+    else
+        ins_elem(d, 0, V_S1, 0, 1 << kind);
+}
+
 // x86 cmpps predicates (hardware masks imm8 to 3 bits for legacy SSE).
 static void emit_cmp_pred(const Insn *in) {
     int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
@@ -1550,13 +1567,13 @@ void emit_sse(const Insn *in, int live) {
             fp_arith(in, fp_sub);
             break;
         case 0x5D:
-            fp_arith(in, fp_min);
+            fp_minmax(in, false);
             break;
         case 0x5E:
             fp_arith(in, fp_div);
             break;
         case 0x5F:
-            fp_arith(in, fp_max);
+            fp_minmax(in, true);
             break;
         case 0x7C: // haddpd, haddps
         case 0x7D: { // hsubpd, hsubps

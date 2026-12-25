@@ -229,6 +229,14 @@ extern _Thread_local bool tr_compat; // the block being built is 32-bit user cod
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
 static inline void E(u32 v) { *tr_cc++ = v; }
 
+// x86 MIN and MAX by compare and select: t = n < s ? n : s, or n > s for max. A NaN or two zeros give s. t must differ from n and s.
+static inline void emit_minmax_select(int t, int n, int s, bool scalar, bool isd, bool is_max) {
+    u32 gt = (scalar ? 0x7EA0E400u : 0x6EA0E400u) | (isd ? 1u << 22 : 0);
+    int a = is_max ? n : s, b = is_max ? s : n;
+    E(gt | (u32)b << 16 | (u32)a << 5 | (u32)t);
+    E(0x6E601C00u | (u32)s << 16 | (u32)n << 5 | (u32)t); // bsl t.16b, n.16b, s.16b
+}
+
 // Global to the block being built.
 u64 tr_cc_va(const u32 *p);
 

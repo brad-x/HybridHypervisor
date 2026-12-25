@@ -713,7 +713,7 @@ static bool ext_populate_mem(const ZydisDecodedInstruction *zi, const ZydisDecod
     if (m->index == ZYDIS_REGISTER_NONE) {
         in->no_index = true;
     } else if (in->vsib) {
-        int ix = zydis_vec_idx(m->index, NULL);
+        int ix = zydis_vec_idx(m->index, &in->srcsz); // a dword gather with qword indices has an xmm destination at both lengths
         if (ix < 0)
             return false;
         in->no_index = false;
@@ -2099,8 +2099,8 @@ static void emit_vcmp_mask(int d, int n, int s, int pred, bool isd) {
             return;
         case 8:
             RRR(eq, T0, n, s);
+            RRR(eq, T1, s, s); // before d is written: it may be s
             RRR(eq, d, n, n);
-            RRR(eq, T1, s, s);
             VANDQ(d, d, T1);
             RR(0x6E205800u, d, d);
             VORRQ(d, d, T0);
@@ -2111,8 +2111,8 @@ static void emit_vcmp_mask(int d, int n, int s, int pred, bool isd) {
         case 12:
             RRR(eq, T0, n, s);
             RR(0x6E205800u, T0, T0);
-            RRR(eq, d, n, n);
             RRR(eq, T1, s, s);
+            RRR(eq, d, n, n);
             VANDQ(d, d, T1);
             VANDQ(d, d, T0);
             return;
@@ -2340,10 +2340,28 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
         case ZYDIS_MNEMONIC_VMULPD:  RRR(0x6E60DC00u, d, n, s); return;
         case ZYDIS_MNEMONIC_VDIVPS:  RRR(0x6E20FC00u, d, n, s); return;
         case ZYDIS_MNEMONIC_VDIVPD:  RRR(0x6E60FC00u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMINPS:  RRR(0x4EA0F400u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMINPD:  RRR(0x4EE0F400u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMAXPS:  RRR(0x4E20F400u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMAXPD:  RRR(0x4E60F400u, d, n, s); return;
+        case ZYDIS_MNEMONIC_VMINPS:
+        case ZYDIS_MNEMONIC_VMINPD: {
+            bool isd = m == ZYDIS_MNEMONIC_VMINPD;
+            if (tr_fpcr_merges_scalar) {
+                RRR(isd ? 0x4EE0F400u : 0x4EA0F400u, d, n, s);
+            } else {
+                emit_minmax_select(T0, n, s, false, isd, false);
+                vmov128(d, T0);
+            }
+            return;
+        }
+        case ZYDIS_MNEMONIC_VMAXPS:
+        case ZYDIS_MNEMONIC_VMAXPD: {
+            bool isd = m == ZYDIS_MNEMONIC_VMAXPD;
+            if (tr_fpcr_merges_scalar) {
+                RRR(isd ? 0x4E60F400u : 0x4E20F400u, d, n, s);
+            } else {
+                emit_minmax_select(T0, n, s, false, isd, true);
+                vmov128(d, T0);
+            }
+            return;
+        }
         case ZYDIS_MNEMONIC_VSQRTPS: RR(0x6EA1F800u, d, n); return;
         case ZYDIS_MNEMONIC_VSQRTPD: RR(0x6EE1F800u, d, n); return;
         case ZYDIS_MNEMONIC_VRSQRTPS:
@@ -4432,8 +4450,12 @@ void emit_ext(const Insn *in, int live) {
             u32 fsz = isd ? 1u << 22 : 0;
             bool direct_d = (d == n) && tr_fpcr_merges_scalar;
             int res_v = direct_d ? d : T0;
+            bool is_min = mnem == ZYDIS_MNEMONIC_VMINSS || mnem == ZYDIS_MNEMONIC_VMINSD;
+            bool is_max = mnem == ZYDIS_MNEMONIC_VMAXSS || mnem == ZYDIS_MNEMONIC_VMAXSD;
             if (mnem == ZYDIS_MNEMONIC_VSQRTSS || mnem == ZYDIS_MNEMONIC_VSQRTSD) {
                 RR(0x1E21C000u | fsz, res_v, s);
+            } else if ((is_min || is_max) && !tr_fpcr_merges_scalar) {
+                emit_minmax_select(res_v, n, s, true, isd, is_max);
             } else {
                 u32 base = (mnem == ZYDIS_MNEMONIC_VADDSS || mnem == ZYDIS_MNEMONIC_VADDSD) ? 0x1E202800u :
                            (mnem == ZYDIS_MNEMONIC_VSUBSS || mnem == ZYDIS_MNEMONIC_VSUBSD) ? 0x1E203800u :
@@ -5412,7 +5434,8 @@ void emit_ext(const Insn *in, int live) {
             int dest = ex->op_reg[0];
             int mask = ex->op_reg[2];
             int idx = in->index;
-            int nlanes = (int)db / data_sz;
+            bool two_dwords = qindex && !qdata && in->srcsz == 16; // the result's upper half is zero
+            int nlanes = two_dwords ? 2 : (int)db / data_sz;
             int index_bytes = nlanes * idx_sz;
             int sign = data_sz * 8 - 1;
             if (!in->vsib) {
@@ -5461,6 +5484,8 @@ void emit_ext(const Insn *in, int live) {
                 ins_gpr(dvec, dlane, S2, data_sz);
                 *skip |= ((u32)(tr_cc - skip) & 0x3fff) << 5;
             }
+            if (two_dwords)
+                RRR(0x0EA01C00u, dest, dest, dest); // mov vd.8b, vd.8b clears the upper half
             if (db == 32)
                 ymm_store_hi(V_S2, dest);
             else
@@ -5696,7 +5721,7 @@ void emit_ext(const Insn *in, int live) {
                 ext_load256_pair(in, V_MEM, V_S0);
             }
             int n_home = ymm_resident(n);
-            int n_hi = n_home >= 0 ? n_home : (ymm_load_hi(V_S1, n), V_S1);
+            int n_hi = n_home >= 0 ? n_home : (ymm_load_hi(28, n), 28); // emit_mpsadbw_lane overwrites V_S1, V_S2 and v27
             emit_mpsadbw_lane(d, n, s_lo, imm & 7);
             int d_home = ymm_resident(d);
             int d_hi = d_home >= 0 ? d_home : 28;
