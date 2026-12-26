@@ -68,7 +68,7 @@ typedef struct {
 typedef struct {
     bool mon_resync, walk_any_tables, evicting, event_delivered, code_cache_reset, t2_synced;
     u64 trap_pc;
-    u32 zap_why, deliver_depth;
+    u32 zap_why, deliver_depth, hw_irq_delivering;
     u64 pt_step_slot, *pt_step_pte, pt_step_va;
     u64 note_wait_cr3, note_wait_status;
     u64 rs_saved[MAX_VIEWS]; // where this vCPU's return stack stood when it left each view. 0: not been there yet
@@ -1092,8 +1092,11 @@ static Walk x86_walk_mode(u64 cr3, u64 va, u32 access, bool set_ad, u8 mode) {
             if (set_ad) {
                 for (int l = 3; l >= level; l--) {
                     u64 want = w.read[l] | X_A | (l == level && (access & 2) ? X_D : 0);
-                    if (want != w.read[l] && !__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-                        return x86_walk_mode(cr3, va, access, set_ad, 0);
+                    if (want != w.read[l]) {
+                        if (!__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                            return x86_walk_mode(cr3, va, access, set_ad, 0);
+                        w.read[l] = want;
+                    }
                 }
                 w.dirty = w.dirty || (access & 2);
             }
@@ -1753,7 +1756,7 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     if (reason == STOP_MONITOR_FAULT)
         c->req_a[5] = engine_capture_code_fault(d, PRIV_VA + OFF_CC, PRIV_VA + OFF_CC2, CC_SIZE);
     mon_unlock_all();
-    bool resumable = c->hybrid && rip && (reason == STOP_UNTRANSLATED || reason == STOP_UNSUPPORTED || reason == STOP_FALLBACK);
+    bool resumable = c->hybrid && (rip || c->fallback_irq) && (reason == STOP_UNTRANSLATED || reason == STOP_UNSUPPORTED || reason == STOP_FALLBACK);
     // A vector already taken from QEMU's APIC goes first. The instruction restarts on return from the handler, and the host never sits on
     // an interrupt it cannot see through a long stay on TCG.
     if (resumable && c->irq_pending && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip) {
@@ -1766,9 +1769,13 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     c->req_a[3] = b;
     c->req_a[4] = d;
     if (resumable) {
+        // Leaving the engine for TCG already satisfies any pending boundary request.
+        c->stop_requested = 0;
+        me->hw_irq_delivering = 0;
         c->req_r[0] = rip;
         x87_flush_fast_cache();
         hostcall(HC_FALLBACK);
+        c->fallback_irq = 0;
         c->fp_d_valid = 0;
         mon_resync = true;
         mon_restart();
@@ -3067,8 +3074,15 @@ again:;
         code_cache_reset = true;
         reset_all_return_stacks();
     }
-    if (single)
+    if (single) {
+        if (c->req_r[3]) {
+            u64 next_va = (rip & ~0xfffULL) + 4096ULL;
+            if (is_legacy32())
+                next_va = (u32)next_va;
+            x86_walk(c->cr3, next_va, 16u | (c->cpl == 3 ? 4u : 0u), true);
+        }
         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
+    }
     tr_arm = c->req_r[0];
     tr_f0 = c->req_r[2];
     tr_f1 = c->req_r[3];
@@ -3131,12 +3145,22 @@ again:;
         goto again;
     }
     track_root(v, rip, &w);
+    u32 fetch_access = 16u | (c->cpl == 3 ? 4u : 0u);
+    u64 next_va = (rip & ~0xfffULL) + 4096ULL;
+    if (is_legacy32())
+        next_va = (u32)next_va;
+    bool missed_x_mark = false;
     if (shared >= 0) { // this view just needs its own path built, so that a change to its slot above the directory reaches zap_entry
         shadow_slot(v, rip, &w, 0, 0);
         v->sees_shared = 1;
         shared_mark(shared, rip, v);
-        if (tr_f1)
-            shared_mark(shared, (rip & ~0xfffULL) + 4096, v);
+        if (tr_f1) {
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
+            if (w2.ok)
+                shared_mark(shared, next_va, v);
+            else
+                missed_x_mark = true;
+        }
     } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 0, 0);
@@ -3144,60 +3168,60 @@ again:;
         View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
         mark_x_slot(keeper, rip, &w);
         if (tr_f1) {
-            u64 next = (rip & ~0xfffULL) + 4096;
-            Walk w2 = x86_walk(c->cr3, next, 0, false);
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
             if (w2.ok)
-                mark_x_slot(keeper, next, &w2);
+                mark_x_slot(keeper, next_va, &w2);
+            else
+                missed_x_mark = true;
         }
     } else {
         mark_x_slot(v, rip, &w);
-        if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
-            View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
-            if (keeper != v)
-                mark_x_slot(keeper, rip, &w);
-        }
+        View *keeper = (!is_legacy32() && c->cpl == 0 && (rip >> 47)) ? domain_keeper(w.read[3] & X_ADDR, v) : NULL;
+        if (keeper && keeper != v) // shared with other views: the domain's keeper must see writes to this mapping too
+            mark_x_slot(keeper, rip, &w);
         if (tr_f1) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
-            u64 next = (rip & ~0xfffULL) + 4096;
-            if (is_legacy32())
-                next = (u32)next;
-            Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok)
-                mark_x_slot(v, next, &w2);
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
+            if (w2.ok) {
+                mark_x_slot(v, next_va, &w2);
+                if (keeper && keeper != v)
+                    mark_x_slot(keeper, next_va, &w2);
+            } else {
+                missed_x_mark = true;
+            }
         }
     }
+    bool retry_translation = missed_x_mark;
     if (smp) {
         // The host read tables with nothing protecting them, and a frame's mark may have gone since. From here a store or remap finds this block, and anything earlier
         // shows now: look again, and if it moved or the frame needed marking again, what was translated may be stale.
-        Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
+        Walk now = x86_walk(c->cr3, rip, fetch_access, true);
         bool moved = !now.ok || (now.gpa & ~0xfffULL) != (tr_f0 & ~1ULL);
         if (tr_f1) { // a block that runs onto the next page
-            u64 next_va = (rip & ~0xfffULL) + 4096;
-            if (is_legacy32())
-                next_va = (u32)next_va;
-            Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
+            Walk next = x86_walk(c->cr3, next_va, fetch_access, true);
             moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (tr_f1 & ~1ULL);
         }
-        if (newly_code || moved) {
-            mon_unlock();
-            c->req_a[1] = KILL_STORE;
+        retry_translation = retry_translation || newly_code || moved;
+    }
+    if (retry_translation) {
+        mon_unlock();
+        c->req_a[1] = KILL_STORE;
+        c->req_a[2] = 4096u;
+        c->req_a[3] = ~0u;
+        c->req_a[0] = tr_f0 & ~1ULL;
+        hostcall(HC_SMC);
+        if (tr_f1 & 1) {
+            c->req_a[0] = tr_f1 & ~1ULL;
             c->req_a[2] = 4096u;
             c->req_a[3] = ~0u;
-            c->req_a[0] = tr_f0 & ~1ULL;
             hostcall(HC_SMC);
-            if (tr_f1 & 1) {
-                c->req_a[0] = tr_f1 & ~1ULL;
-                c->req_a[2] = 4096u;
-                c->req_a[3] = ~0u;
-                hostcall(HC_SMC);
-            }
-            reset_all_return_stacks();
-            // Over again, unless another vCPU keeps storing to this frame, as with code and busy data on one page. Then one instruction, from a one-off block no store can take
-            // away, is progress however often that happens.
-            site = 0;
-            kind = 0;
-            single = ++attempts >= 8;
-            goto again;
         }
+        reset_all_return_stacks();
+        // Over again, unless another vCPU keeps storing to this frame, as with code and busy data on one page. Then one instruction, from a one-off block no store can take
+        // away, is progress however often that happens.
+        site = 0;
+        kind = 0;
+        single = ++attempts >= 8;
+        goto again;
     }
     mon_unlock();
     if (found_here) { // what the host does after translating
@@ -3391,9 +3415,7 @@ static inline bool shadow_desc_nobody_home(const ShadowDesc *d) {
 // page, then swap the PTE only if A is still clear. With the bit lost, the thread runs on in the old page and its writes are gone.
 static inline bool pte_a_cleared(u64 old, u64 next) { return (old & X_A) && !(next & X_A); }
 static inline bool pte_arch_same(u64 old, u64 next, u32 level) {
-    if (!(old & X_P))
-        return false;
-    if ((level == 0 || (old & X_PS)) && pte_a_cleared(old, next))
+    if (!(old & X_P) || pte_a_cleared(old, next))
         return false;
     if (level == 0)
         return (old & X_ARCH_LEAF) == (next & X_ARCH_LEAF);
@@ -4261,17 +4283,13 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
     c->stat_mmu_store_unchanged[kind] += before == after;
 }
 
-// Accessed is ignored in the tables above the leaf, but the leaf must still have it: a mapping installed after the guest cleared it
-// would never set it again.
+// Every walked paging-structure entry that carries an Accessed bit must still have it set:
+// a shadow mapping installed after the guest cleared A would never set it again.
 static inline bool walk_still_valid(const Walk *w) {
-    u64 leaf_a = w->walk_mode == 2 ? (u64)__atomic_load_n((const u32 *)w->chain[w->leaf_level], __ATOMIC_ACQUIRE)
-                                   : __atomic_load_n(w->chain[w->leaf_level], __ATOMIC_ACQUIRE);
-    if (!(leaf_a & X_A))
-        return false;
     if (w->walk_mode == 2) {
         for (int l = 1; l >= w->leaf_level; l--) {
             u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
-            if ((cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
+            if (!(cur & (u32)X_A) || (cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
                 return false;
         }
         return true;
@@ -4280,13 +4298,15 @@ static inline bool walk_still_valid(const Walk *w) {
         if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
             return false;
         for (int l = 1; l >= w->leaf_level; l--) {
-            if ((__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+            u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+            if (!(cur & X_A) || (cur & ~X_A) != (w->read[l] & ~X_A))
                 return false;
         }
         return true;
     }
     for (int l = 3; l >= w->leaf_level; l--) {
-        if ((__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+        u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+        if (!(cur & X_A) || (cur & ~X_A) != (w->read[l] & ~X_A))
             return false;
     }
     return true;
@@ -5861,33 +5881,45 @@ static void handle_data_abort(bool lower) {
             mon_unlock();
             return;
         }
-        // Compare-and-swap and swap are how kernels update live PTEs. Both
-        // W and X forms can hit a tracked frame (including either PTE half).
+        // Compare-and-swap and swap are how kernels update live PTEs. All
+        // B/H/W/X forms can hit a tracked frame (including sub-word PTE updates).
         // Lock-free walkers update A/D outside mon_lock, so the memory operation
         // itself must be atomic; a locked load followed by a store can lose A/D.
         u32 word = *(u32 *)c->elr;
-        bool is_cas = (word & 0xBFE0FC00u) == 0x88E0FC00u;
-        bool is_swap = (word & 0xBFE0FC00u) == 0xB8E08000u;
-        bool wide_atomic = (word >> 30) & 1;
-        if (!(w.gpa & (wide_atomic ? 7 : 3)) && (is_cas || is_swap)) {
+        bool is_cas = (word & 0x3FA07C00u) == 0x08A07C00u;
+        bool is_swap = (word & 0x3F20FC00u) == 0x38208000u;
+        u32 atomic_bytes = 1u << (word >> 30);
+        if (!(w.gpa & (u64)(atomic_bytes - 1u)) && (is_cas || is_swap)) {
             u32 rs = (word >> 16) & 31, rt = word & 31;
             u64 rs_v = rs == 31 ? 0 : c->x[rs], rt_v = rt == 31 ? 0 : c->x[rt];
             u64 old, next;
-            if (wide_atomic) {
+            if (atomic_bytes == 8u) {
                 u64 expected = rs_v;
                 bool changed = is_cas && __atomic_compare_exchange_n((u64 *)RAM(w.gpa), &expected, rt_v,
                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 old = is_cas ? expected : __atomic_exchange_n((u64 *)RAM(w.gpa), rs_v, __ATOMIC_SEQ_CST);
                 next = is_cas ? (changed ? rt_v : old) : rs_v;
-            } else {
+            } else if (atomic_bytes == 4u) {
                 u32 expected = (u32)rs_v;
                 bool changed = is_cas && __atomic_compare_exchange_n((u32 *)RAM(w.gpa), &expected, (u32)rt_v,
                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 old = is_cas ? expected : __atomic_exchange_n((u32 *)RAM(w.gpa), (u32)rs_v, __ATOMIC_SEQ_CST);
                 next = is_cas ? (changed ? (u32)rt_v : old) : (u32)rs_v;
+            } else if (atomic_bytes == 2u) {
+                u16 expected = (u16)rs_v;
+                bool changed = is_cas && __atomic_compare_exchange_n((u16 *)RAM(w.gpa), &expected, (u16)rt_v,
+                    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                old = is_cas ? expected : __atomic_exchange_n((u16 *)RAM(w.gpa), (u16)rs_v, __ATOMIC_SEQ_CST);
+                next = is_cas ? (changed ? (u16)rt_v : old) : (u16)rs_v;
+            } else {
+                u8 expected = (u8)rs_v;
+                bool changed = is_cas && __atomic_compare_exchange_n((u8 *)RAM(w.gpa), &expected, (u8)rt_v,
+                    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                old = is_cas ? expected : __atomic_exchange_n((u8 *)RAM(w.gpa), (u8)rs_v, __ATOMIC_SEQ_CST);
+                next = is_cas ? (changed ? (u8)rt_v : old) : (u8)rs_v;
             }
             if (next != old)
-                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide_atomic && !is_legacy32(), old, next);
+                pt_slot_changed_impl(w.gpa & ~7ULL, false, atomic_bytes == 8u && !is_legacy32(), old, next);
             if (is_cas) {
                 if (rs != 31)
                     c->x[rs] = old;
@@ -5897,31 +5929,51 @@ static void handle_data_abort(bool lower) {
             mon_unlock();
             return;
         }
-        // LOCK AND/OR/XOR/ADD as LSE. Guest stores trap, but the independent
+        // LOCK AND/OR/XOR/ADD as LSE (B/H/W/X). Guest stores trap, but the independent
         // A/D walkers do not: use the corresponding atomic RMW on the RAM alias.
-        if ((word & 0xBF20CC00u) == 0xB8200000u && !(far & ((word >> 30) & 1 ? 7 : 3))) {
-            bool wide = (word >> 30) & 1;
+        if ((word & 0x3F20CC00u) == 0x38200000u && !(far & (u64)(atomic_bytes - 1u)) && !(w.gpa & (u64)(atomic_bytes - 1u))) {
             u32 rs = (word >> 16) & 31, rt = word & 31, op = (word >> 12) & 3;
-            u64 *slot8 = (u64 *)RAM(w.gpa);
-            u32 *slot4 = (u32 *)RAM(w.gpa);
             u64 v = rs == 31 ? 0 : c->x[rs];
-            if (!wide) v = (u32)v;
-            u64 old;
-            if (wide)
+            u64 old, next;
+            if (atomic_bytes == 8u) {
+                u64 *slot8 = (u64 *)RAM(w.gpa);
                 old = op == 0 ? __atomic_fetch_add(slot8, v, __ATOMIC_SEQ_CST) :
                     op == 1 ? __atomic_fetch_and(slot8, ~v, __ATOMIC_SEQ_CST) :
                     op == 2 ? __atomic_fetch_xor(slot8, v, __ATOMIC_SEQ_CST) :
                               __atomic_fetch_or(slot8, v, __ATOMIC_SEQ_CST);
-            else
-                old = op == 0 ? __atomic_fetch_add(slot4, (u32)v, __ATOMIC_SEQ_CST) :
-                    op == 1 ? __atomic_fetch_and(slot4, ~(u32)v, __ATOMIC_SEQ_CST) :
-                    op == 2 ? __atomic_fetch_xor(slot4, (u32)v, __ATOMIC_SEQ_CST) :
-                              __atomic_fetch_or(slot4, (u32)v, __ATOMIC_SEQ_CST);
-            u64 next = op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v;
-            if (!wide) next = (u32)next;
-            mmu_observe_store(wide ? 3 : 2, old, next);
+                next = op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v;
+                mmu_observe_store(3, old, next);
+            } else if (atomic_bytes == 4u) {
+                u32 *slot4 = (u32 *)RAM(w.gpa);
+                u32 v32 = (u32)v;
+                u32 o32 = op == 0 ? __atomic_fetch_add(slot4, v32, __ATOMIC_SEQ_CST) :
+                    op == 1 ? __atomic_fetch_and(slot4, ~v32, __ATOMIC_SEQ_CST) :
+                    op == 2 ? __atomic_fetch_xor(slot4, v32, __ATOMIC_SEQ_CST) :
+                              __atomic_fetch_or(slot4, v32, __ATOMIC_SEQ_CST);
+                old = o32;
+                next = (u32)(op == 0 ? o32 + v32 : op == 1 ? o32 & ~v32 : op == 2 ? o32 ^ v32 : o32 | v32);
+                mmu_observe_store(2, old, next);
+            } else if (atomic_bytes == 2u) {
+                u16 *slot2 = (u16 *)RAM(w.gpa);
+                u16 v16 = (u16)v;
+                u16 o16 = op == 0 ? __atomic_fetch_add(slot2, v16, __ATOMIC_SEQ_CST) :
+                    op == 1 ? __atomic_fetch_and(slot2, (u16)~v16, __ATOMIC_SEQ_CST) :
+                    op == 2 ? __atomic_fetch_xor(slot2, v16, __ATOMIC_SEQ_CST) :
+                              __atomic_fetch_or(slot2, v16, __ATOMIC_SEQ_CST);
+                old = o16;
+                next = (u16)(op == 0 ? o16 + v16 : op == 1 ? o16 & ~v16 : op == 2 ? o16 ^ v16 : o16 | v16);
+            } else {
+                u8 *slot1 = (u8 *)RAM(w.gpa);
+                u8 v8 = (u8)v;
+                u8 o8 = op == 0 ? __atomic_fetch_add(slot1, v8, __ATOMIC_SEQ_CST) :
+                    op == 1 ? __atomic_fetch_and(slot1, (u8)~v8, __ATOMIC_SEQ_CST) :
+                    op == 2 ? __atomic_fetch_xor(slot1, v8, __ATOMIC_SEQ_CST) :
+                              __atomic_fetch_or(slot1, v8, __ATOMIC_SEQ_CST);
+                old = o8;
+                next = (u8)(op == 0 ? o8 + v8 : op == 1 ? o8 & ~v8 : op == 2 ? o8 ^ v8 : o8 | v8);
+            }
             if (next != old)
-                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide && !is_legacy32(), old, next);
+                pt_slot_changed_impl(w.gpa & ~7ULL, false, atomic_bytes == 8u && !is_legacy32(), old, next);
             if (rt != 31)
                 c->x[rt] = old;
             c->elr += 4;
@@ -6187,6 +6239,17 @@ static void fex_unspill_state(void) {
     mon_sync_fp_mode();
 }
 
+_Noreturn static void deliver_unsupported_legacy32(u64 fault_rip, u64 a, u64 b) {
+    // If we were delivering an already-acknowledged hardware IRQ (APIC ISR bit already set),
+    // hand the vector back to the host via fallback_irq so TCG delivers it instead of dropping it.
+    if (c->hybrid && me->hw_irq_delivering) {
+        c->fallback_irq = me->hw_irq_delivering;
+        me->hw_irq_delivering = 0;
+    }
+    deliver_depth--;
+    stop(STOP_UNSUPPORTED, fault_rip, 20, a, b);
+}
+
 static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int) {
     t2_sync_on_trap();
     bool was_fex = (c->x[R_FS] == (u64)c + 32768ULL);
@@ -6269,8 +6332,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         }
         if (type == 5u || type == 6u || type == 7u) {
             // Task gates (e.g. XP #DF/NMI/#MC) and 16-bit gates hand cleanly to TCG.
-            deliver_depth--;
-            stop(STOP_UNSUPPORTED, fault_rip, 20, vector, 0);
+            deliver_unsupported_legacy32(fault_rip, vector, 0);
         }
         u64 target = (gate & 0xffffULL) | ((gate >> 32) & 0xffff0000ULL);
         u32 sel = (u32)((gate >> 16) & 0xffffu);
@@ -6287,8 +6349,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         }
         u32 new_cpl = (cdesc & DESC_CONFORMING) ? c->cpl : desc_dpl(cdesc);
         if ((new_cpl != 0 && new_cpl != 3) || (cdesc & DESC_L) || !(cdesc & DESC_D) || !desc_flat(cdesc)) {
-            deliver_depth--;
-            stop(STOP_UNSUPPORTED, fault_rip, 20, sel, cdesc);
+            deliver_unsupported_legacy32(fault_rip, sel, cdesc);
         }
         u32 esp = (u32)c->x[4], old_esp = esp;
         u32 eflags = (u32)rflags_get();
@@ -6319,8 +6380,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
                 return;
             }
             if (!desc_flat(sd) || !(sd & DESC_D) || (sd & DESC_CONFORMING)) {
-                deliver_depth--;
-                stop(STOP_UNSUPPORTED, fault_rip, 20, tss_ss, sd);
+                deliver_unsupported_legacy32(fault_rip, tss_ss, sd);
             }
             esp = tss_esp;
             new_ss = (u32)((tss_ss & ~3u) | new_cpl);
@@ -6356,6 +6416,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         set_mode(new_cpl, true);
         c->halted = 0;
         deliver_depth--;
+        me->hw_irq_delivering = 0;
         c->elr = translate_here(target, 0, 0, false);
         return;
     }
@@ -6434,6 +6495,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     set_mode(new_cpl, false);
     c->halted = 0;
     deliver_depth--;
+    me->hw_irq_delivering = 0;
     c->elr = translate_here(target, 0, 0, false);
 }
 
@@ -6455,7 +6517,9 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
         c->irq_pending = 0;
     }
     c->stat_irq++;
+    me->hw_irq_delivering = vector + 1;
     deliver(vector, 0, false, rip, false);
+    me->hw_irq_delivering = 0;
 }
 
 // Frames written behind the monitor's back. Same treatment as a store that traps, except that nothing has to be re-run.
@@ -6566,6 +6630,7 @@ static void host_resync(void) {
     c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
     deliver_depth = 0;
+    me->hw_irq_delivering = 0;
     if (c->tr_flushed) { // the code cache was reset while this vCPU was out: its return stacks hold old addresses
         c->tr_flushed = 0;
         code_cache_reset = true;
@@ -6582,6 +6647,69 @@ static void sync_host_irq(bool can_acknowledge) {
         c->irq_pending = (u32)c->req_r[0] + 1;
 }
 
+static inline bool hybrid_fast_beats_host_with_line(u32 apic_vector, bool line) {
+    return c->hybrid && apic_vector != 0 && !c->irq_pending &&
+        (!line ||
+         (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
+}
+
+static inline bool hybrid_fast_beats_host(u32 apic_vector) {
+    return hybrid_fast_beats_host_with_line(apic_vector, __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE));
+}
+
+// Arbitrate waking interrupts in hybrid SVC_HLT using the same priority and
+// stop_requested rules as exit_check():
+//   1. An already-acknowledged host vector (c->irq_pending) always delivers at
+//      return RIP `next` before any stop or instruction fetch of `next`.
+//   2. Otherwise, if stop_requested is set, do not consume an unacknowledged
+//      fast IPI or acknowledge a new host IRQ (caller honours HC_BOUNDARY at hlt_rip).
+//   3. Otherwise, snapshot irq_line once and compare ready fast IPI vs pending
+//      host IRQ: deliver the winning interrupt (re-checking stop_requested right
+//      before consuming/acknowledging), and if a host ack yields no deliverable
+//      vector, fall back to delivering any ready fast IPI unless stop_requested.
+// Returns true iff an interrupt was delivered (c->elr now points to its handler).
+static bool hlt_try_deliver_hybrid(u64 next) {
+    hv_stimer_check();
+    apic_merge_host();
+    if (c->irq_pending) {
+        irq_deliver_now(next, 0);
+        return true;
+    }
+    if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+        return false;
+    u32 vec = apic_ready_vector();
+    bool line = __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE);
+    if (hybrid_fast_beats_host_with_line(vec, line)) {
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+            return false;
+        irq_deliver_now(next, vec);
+        return true;
+    }
+    if (line) {
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+            return false;
+        sync_host_irq(true);
+        if (c->irq_pending) {
+            irq_deliver_now(next, 0);
+            return true;
+        }
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+            return false;
+        // Host line produced no deliverable vector (spurious, masked, or dropped);
+        // re-merge and deliver any ready fast IPI so a wakeup is never lost.
+        hv_stimer_check();
+        apic_merge_host();
+        vec = apic_ready_vector();
+        if (vec) {
+            if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+                return false;
+            irq_deliver_now(next, vec);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void exit_check(bool after_sync_progress, bool refresh_host_irq);
 
 // Reached through mon_restart with the monitor's stack reset: a stop abandons whatever called it.
@@ -6591,6 +6719,7 @@ void mon_after_stop(void) {
         host_resync();
     }
     deliver_depth = 0;
+    me->hw_irq_delivering = 0;
     exit_check(false, false);
 }
 
@@ -6658,8 +6787,7 @@ again:
     // Do not dequeue an interrupt before a complete x86 boundary. In the
     // shadowed fallback case the pending vector must stay visible to TCG.
     bool can_acknowledge = !stop_now && if_open && found && exact && rip != c->irq_shadow_rip;
-    bool fast_beats_host = c->hybrid && apic_vector != 0 && !c->irq_pending &&
-        (!c->irq_line || (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
+    bool fast_beats_host = hybrid_fast_beats_host(apic_vector);
     if (fast_beats_host) {
         if (refresh_host_irq) {
             sync_host_irq(false); // drop HVF virtual IRQ line without BQL; fast-IPI delivers in EL1
@@ -9603,66 +9731,35 @@ void mon_sync(void) {
                         me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
                         stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
                     }
-                    hv_stimer_check();
-                    if (!c->irq_pending) {
-                        apic_merge_host();
-                        bool did_poll = false;
-                        if (!apic_ready_vector() &&
-                            !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                            !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
-                            me->hlt_poll_cur > 0) {
-                            did_poll = true;
-                            __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
-                            u64 until = entry_cnt + me->hlt_poll_cur;
-                            u64 st_dl = hv_stimer_earliest_deadline();
-                            if (st_dl != 0 && st_dl < until)
-                                until = st_dl;
-                            while (!apic_host_irr_any() &&
-                                   !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
-                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
-                                   RSR(cntvct_el0) < until)
-                                __asm__ volatile("yield");
-                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                            __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
-                            hv_stimer_check();
-                            apic_merge_host();
-                        }
-                        if (apic_ready_vector()) {
-                            if (did_poll) {
-                                c->stat_hlt_polled++;
-                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
-                            }
-                            c->elr = translate_here(next, 0, 0, false);
+                    if (hlt_try_deliver_hybrid(next))
+                        break;
+                    if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && me->hlt_poll_cur > 0) {
+                        __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
+                        u64 until = entry_cnt + me->hlt_poll_cur;
+                        u64 st_dl = hv_stimer_earliest_deadline();
+                        if (st_dl != 0 && st_dl < until)
+                            until = st_dl;
+                        while (!apic_host_irr_any() &&
+                               !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                               !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
+                               RSR(cntvct_el0) < until)
+                            __asm__ volatile("yield");
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
+                        if (hlt_try_deliver_hybrid(next)) {
+                            c->stat_hlt_polled++;
+                            me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             break;
                         }
-                        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-                            sync_host_irq(true); // HLT retires before accepting the wake interrupt
-                            if (c->irq_pending && did_poll) {
-                                c->stat_hlt_polled++;
-                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
-                            }
-                        }
-                    }
-                    if (c->irq_pending) { // sti; hlt with a vector already in hand: the hlt is over before it starts
-                        c->elr = translate_here(next, 0, 0, false);
-                        break;
                     }
                     // Flush lazy T2/FEX/x87 state once before HC_HLT so any boundary return exposes exact state.
                     t2_sync_on_trap();
                     if (c->x[R_FS] == (u64)c + 32768ULL)
                         fex_unspill_state();
                     x87_flush_fast_cache();
-                    bool hlt_boundary = false;
                     for (;;) {
-                        hv_stimer_check();
-                        apic_merge_host();
-                        if (apic_ready_vector() || c->irq_pending)
+                        if (hlt_try_deliver_hybrid(next))
                             break;
-                        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-                            sync_host_irq(true);
-                            if (c->irq_pending)
-                                break;
-                        }
                         if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
                             c->stop_requested = 0;
                             c->req_a[0] = hlt_rip;
@@ -9670,7 +9767,6 @@ void mon_sync(void) {
                             hostcall(HC_BOUNDARY);
                             c->fp_d_valid = 0;
                             host_resync();
-                            hlt_boundary = true;
                             break;
                         }
                         u64 st_dl = hv_stimer_earliest_deadline();
@@ -9689,7 +9785,6 @@ void mon_sync(void) {
                             // Engine.swift returned .boundary(rip: hlt_rip) and QEMU re-entered via setState(req_r[0]).
                             c->fp_d_valid = 0;
                             host_resync();
-                            hlt_boundary = true;
                             break;
                         }
                         if (c->req_r[1] == 1ULL) {
@@ -9720,14 +9815,11 @@ void mon_sync(void) {
                                 hv_stimer_check();
                             }
                         }
-                        apic_merge_host();
-                        bool woke_irq = apic_ready_vector() != 0 || c->irq_pending != 0;
+                        bool woke_irq = hlt_try_deliver_hybrid(next);
                         me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, sleep_ticks, woke_irq);
                         if (woke_irq)
                             break;
                     }
-                    if (!hlt_boundary)
-                        c->elr = translate_here(next, 0, 0, false);
                     break;
                 }
                 for (;;) {
@@ -9745,7 +9837,15 @@ void mon_sync(void) {
                     else if (c->req_r[1])
                         stop(STOP_GUEST_HALT, next, c->x[0], 0, 0);
                 }
-                c->elr = translate_here(next, 0, 0, false);
+                if (c->irq_pending)
+                    irq_deliver_now(next, 0);
+                else {
+                    u32 vec = apic_ready_vector();
+                    if (vec)
+                        irq_deliver_now(next, vec);
+                    else
+                        c->elr = translate_here(next, 0, 0, false);
+                }
                 break;
             }
             case SVC_CPUID: {
