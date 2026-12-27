@@ -223,15 +223,28 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
 // AOT_EMITTER_EPOCH.
 static uint64_t aot_build_id(void) {
 #ifdef __APPLE__
+    static const unsigned char anchor = 0;
     Dl_info info;
-    if (!dladdr((const void *)aot_build_id, &info) || !info.dli_fbase)
+    if (!dladdr(&anchor, &info) || !info.dli_fbase)
         return 0;
     const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
-    const struct load_command *lc = (const struct load_command *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        if (lc->cmd == LC_UUID)
-            return aot_xxh64(((const struct uuid_command *)lc)->uuid, 16, AOT_XXH_ABI_SEED);
-        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+    if (mh->magic != MH_MAGIC_64)
+        return 0;
+    const uint8_t *cmds = (const uint8_t *)(mh + 1);
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < mh->ncmds && mh->sizeofcmds - off >= sizeof(struct load_command); i++) {
+        struct load_command lc;
+        memcpy(&lc, cmds + off, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) || lc.cmdsize > mh->sizeofcmds - off)
+            break;
+        if (lc.cmd == LC_UUID) {
+            if (lc.cmdsize < sizeof(struct uuid_command))
+                return 0;
+            struct uuid_command uc;
+            memcpy(&uc, cmds + off, sizeof(uc));
+            return aot_xxh64(uc.uuid, sizeof(uc.uuid), AOT_XXH_ABI_SEED);
+        }
+        off += lc.cmdsize;
     }
 #endif
     return 0;
@@ -383,6 +396,8 @@ struct AotCache {
     size_t          staged_t2_bytes;
     size_t          staged_pinned_bytes;
     AotStageTable  *stage_cur;
+    AotStageSlot   *stage_order;
+    uint32_t        stage_order_cap;
     uint32_t        stage_count;
     uint32_t        stage_t2_count;
     uint32_t        stage_pinned_count;
@@ -724,6 +739,7 @@ void aot_close(AotCache *c, bool save_dirty) {
         free(st);
         st = prev;
     }
+    free(c->stage_order);
     free(c->frame_cache);
     free(c->path);
     pthread_mutex_destroy(&c->frame_lock);
@@ -906,6 +922,22 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
         }
     }
 
+    if (c->stage_count >= c->stage_order_cap) {
+        uint32_t new_cap = c->stage_order_cap ? c->stage_order_cap * 2U : AOT_STAGE_INIT_BUCKETS;
+        if (new_cap <= c->stage_order_cap ||
+            (size_t)new_cap > SIZE_MAX / sizeof(AotStageSlot)) {
+            pthread_mutex_unlock(&c->lock);
+            return false;
+        }
+        AotStageSlot *no = (AotStageSlot *)realloc(c->stage_order, (size_t)new_cap * sizeof(AotStageSlot));
+        if (!no) {
+            pthread_mutex_unlock(&c->lock);
+            return false;
+        }
+        c->stage_order = no;
+        c->stage_order_cap = new_cap;
+    }
+
     uint8_t *buf = (uint8_t *)aot_arena_alloc_locked(c, rec_sz);
     if (!buf) {
         pthread_mutex_unlock(&c->lock);
@@ -953,6 +985,8 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
     st->slots[h].key_hash = kh;
     __atomic_store_n(&st->slots[h].rec, hdr, __ATOMIC_RELEASE);
 
+    c->stage_order[c->stage_count].key_hash = kh;
+    c->stage_order[c->stage_count].rec = hdr;
     __atomic_store_n(&c->stage_count, c->stage_count + 1U, __ATOMIC_RELEASE);
     c->staged_bytes += rec_sz;
     if (is_pinned) {
@@ -1276,21 +1310,17 @@ bool aot_save(AotCache *c) {
     }
 
     // 1. Snapshot ONLY staged pointers under short c->lock (arena chunks & disk_map are immutable!).
-    if (c->stage_cur) {
-        const AotStageTable *st = c->stage_cur;
-        for (uint32_t i = 0; i < st->buckets; i++) {
-            const AotDiskRecordHeader *hdr = st->slots[i].rec;
-            if (!hdr)
-                continue;
-            size_t rsz = aot_record_disk_size(hdr->code_words, hdr->pcm_count, hdr->reloc_count, hdr->has_t2_meta);
-            AotEmitItem it = { (const uint8_t *)hdr, rsz, st->slots[i].key_hash, hdr->priority };
-            if (hdr->priority >= AOT_PRIO_PINNED)
-                pin_items[pin_n++] = it;
-            else if (hdr->priority >= AOT_PRIO_TIER2)
-                t2_items[t2_n++] = it;
-            else
-                t1_items[t1_n++] = it;
-        }
+    // Emit newest-first so partial truncation drops the oldest records rather than high hash slots.
+    for (uint32_t i = c->stage_count; i-- > 0;) {
+        const AotDiskRecordHeader *hdr = c->stage_order[i].rec;
+        size_t rsz = aot_record_disk_size(hdr->code_words, hdr->pcm_count, hdr->reloc_count, hdr->has_t2_meta);
+        AotEmitItem it = { (const uint8_t *)hdr, rsz, c->stage_order[i].key_hash, hdr->priority };
+        if (hdr->priority >= AOT_PRIO_PINNED)
+            pin_items[pin_n++] = it;
+        else if (hdr->priority >= AOT_PRIO_TIER2)
+            t2_items[t2_n++] = it;
+        else
+            t1_items[t1_n++] = it;
     }
     pthread_mutex_unlock(&c->lock);
 
