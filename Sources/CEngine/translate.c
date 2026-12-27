@@ -9569,11 +9569,11 @@ void tr_init(const TrConfig *config) {
     free(pi_first_page);
     pi_first_page = NULL;
     ctx_ptr->pi_blocks = 0;
-    const char *moves = getenv("LC_HVDBT_PIC_BLOCKS"); // 1: on. 2: on, and the monitor checks the page against the frame
-    if (moves && (*moves == '1' || *moves == '2') && !t2_enabled()) {
+    const char *moves = getenv("LC_HVDBT_PIC_BLOCKS"); // on unless 0. 2: the monitor also checks the page against the frame
+    if (!(moves && *moves == '0') && !t2_enabled()) {
         pi_first_page = calloc(cfg.ram_size >> 12, sizeof(u64));
         if (pi_first_page)
-            ctx_ptr->pi_blocks = ENGINE_PI_ON | (*moves == '2' ? ENGINE_PI_CHECK : 0);
+            ctx_ptr->pi_blocks = ENGINE_PI_ON | (moves && *moves == '2' ? ENGINE_PI_CHECK : 0);
     }
     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
 
