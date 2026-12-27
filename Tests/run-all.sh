@@ -18,6 +18,26 @@ else
     fail=1
 fi
 rm -f "$policy/hlt-poll"
+if clang -O2 -Wl,-dead_strip -I"$here/../Sources/CEngine" -I"$here/../Sources/CEngine/include" \
+    "$here/test-aot-save-full.c" -o "$policy/aot-save-full" && "$policy/aot-save-full"; then
+    echo "pass saving a full AOT cache"
+else
+    echo "FAIL saving a full AOT cache"
+    fail=1
+fi
+rm -f "$policy/aot-save-full"
+for build in 1 2; do
+    clang -O2 -DBUILD=$build -Wl,-dead_strip -I"$here/../Sources/CEngine" -I"$here/../Sources/CEngine/include" \
+        "$here/test-aot-build-id.c" -o "$policy/aot-build-$build"
+done
+first=$("$policy/aot-build-1") again=$("$policy/aot-build-1") second=$("$policy/aot-build-2")
+if [ -n "$first" ] && [ -n "$second" ] && [ "$first" = "$again" ] && [ "$first" != "$second" ]; then
+    echo "pass AOT cache tells engine builds apart"
+else
+    echo "FAIL AOT cache tells engine builds apart"
+    fail=1
+fi
+rm -f "$policy/aot-build-1" "$policy/aot-build-2"
 if clang -O2 -Wall -Wextra -Werror "$here/compat-segment-policy.c" -o "$policy/check" && "$policy/check"; then
     echo "pass supervisor/user segment policies"
 else

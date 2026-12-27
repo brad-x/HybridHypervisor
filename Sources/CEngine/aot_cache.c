@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
 #endif
@@ -216,11 +218,31 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
     return (uint32_t)(h ^ (h >> 32));
 }
 
+// The UUID of the binary the engine is linked into. The linker derives it from the contents, so a
+// build with a changed translator never reads the blocks of an older one, even if nobody raised
+// AOT_EMITTER_EPOCH.
+static uint64_t aot_build_id(void) {
+#ifdef __APPLE__
+    Dl_info info;
+    if (!dladdr((const void *)aot_build_id, &info) || !info.dli_fbase)
+        return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == LC_UUID)
+            return aot_xxh64(((const struct uuid_command *)lc)->uuid, 16, AOT_XXH_ABI_SEED);
+        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+    }
+#endif
+    return 0;
+}
+
 uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes) {
     const uint64_t sig[] = {
         AOT_FORMAT_VERSION,
         AOT_EMITTER_EPOCH,
         build_stamp,
+        aot_build_id(),
         process_modes,
         (uint64_t)sizeof(EngineCtx),
         (uint64_t)sizeof(PcMap),
@@ -1274,24 +1296,23 @@ bool aot_save(AotCache *c) {
 
     // 2. Collect surviving entries from immutable mmap'd disk file WITHOUT holding c->lock!
     // Note: aot_record() already skips keys present in disk_map, so staged and disk keys are disjoint.
-    if (c->disk_map && c->disk_index) {
-        for (uint32_t i = 0; i < c->disk_buckets; i++) {
-            uint64_t off = c->disk_index[i].rec_off;
-            if (!off)
-                continue;
-            AotBlockView dv;
-            if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
-                continue;
-            uint64_t kh = c->disk_index[i].key_hash;
-            size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
-            AotEmitItem it = { c->disk_map + off, rsz, kh, dv.priority };
-            if (dv.priority >= AOT_PRIO_PINNED)
-                pin_items[pin_n++] = it;
-            else if (dv.priority >= AOT_PRIO_TIER2)
-                t2_items[t2_n++] = it;
-            else
-                t1_items[t1_n++] = it;
-        }
+    // Read them in file order, newest first, so that a full cache drops its oldest blocks. In index
+    // order it would drop the highest hash slots at every save, until the low ones are one solid run
+    // that every insert and every lookup miss has to walk.
+    uint64_t off = c->disk_payload_off;
+    for (uint32_t i = 0; c->disk_map && i < c->disk_entry_count; i++) {
+        AotBlockView dv;
+        if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
+            break;
+        size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
+        AotEmitItem it = { c->disk_map + off, rsz, aot_hash_key(&dv.key), dv.priority };
+        if (dv.priority >= AOT_PRIO_PINNED)
+            pin_items[pin_n++] = it;
+        else if (dv.priority >= AOT_PRIO_TIER2)
+            t2_items[t2_n++] = it;
+        else
+            t1_items[t1_n++] = it;
+        off += rsz;
     }
 
     // Strict persistence order: AOT_PRIO_PINNED > AOT_PRIO_TIER2 > AOT_PRIO_TIER1.

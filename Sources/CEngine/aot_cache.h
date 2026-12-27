@@ -8,7 +8,7 @@
 //   3. Zero-copy mmap read on startup + crash-safe atomic write (temp file + fsync + rename) on flush/exit.
 //   4. Tier-2 hot-loop blocks (including Round 2 T2TrapMeta for memop-safe YMM8..15 & stack-slot residency)
 //      are stored with AOT_PRIO_TIER2 so they survive disk caps first and promote immediately on warm boot (0 ms).
-//   5. Default OFF unless LC_HVDBT_AOT_CACHE=<path> is configured (100% backward compatible, zero overhead).
+//   5. Default OFF unless LC_HVDBT_AOT_CACHE=<path> is configured; 0 or empty is off too (zero overhead).
 #pragma once
 
 #include <stdbool.h>
@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define AOT_MAGIC_STR "HVDBTAOT"
-#define AOT_FORMAT_VERSION 2U
+#define AOT_FORMAT_VERSION 3U // same layout as 2, whose files can have a badly clustered index
 #define AOT_EMITTER_EPOCH 38U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
