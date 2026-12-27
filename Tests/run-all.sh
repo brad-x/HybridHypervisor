@@ -161,6 +161,15 @@ else
     echo "FAIL shared-table-reuse"
     fail=1
 fi
+# The same code at many addresses: as usual, with position-independent blocks, and with their check in the monitor.
+if zsh "$here/build-cross-key-jumps.sh" "${images:A}" moving-code; then
+    for pic in 0 1 2; do
+        LC_HVDBT_PIC_BLOCKS=$pic ENGINE_SHARE=1 ENGINE_ALARM=60 "$engine" --kernel "$images/moving-code" && echo "pass moving-code, LC_HVDBT_PIC_BLOCKS=$pic" || { echo "FAIL moving-code, LC_HVDBT_PIC_BLOCKS=$pic"; fail=1; }
+    done
+else
+    echo "FAIL moving-code"
+    fail=1
+fi
 # kernel-far-null-stack deliberately needs TCG for its transient invalid
 # Engine stack model. Compare that image under real QEMU+hybrid and plain TCG;
 # a standalone Engine pass is not the expected behavior for that fixture.

@@ -3279,16 +3279,11 @@ again:;
         single = ++attempts >= 8;
         goto again;
     }
+    if (found_here && (site || kind == SVC_LOOKUP_MISS)) // still locked: a remap from here on finds the entry and takes it out
+        view_insert_here(c->view, rip, tr_arm, found, found_seq);
     mon_unlock();
-    if (found_here) { // what the host does after translating
-        if (kind == SVC_LOOKUP_MISS)
-            view_insert_here(c->view, rip, tr_arm, found, found_seq);
-        else if (site) {
-            if (__atomic_load_n(&found->seq, __ATOMIC_ACQUIRE) == found_seq) // a link into a block dying just now is as the host's: its entry traps
-                link_here(site, kind, tr_arm, rip, 0);
-            view_insert_here(c->view, rip, tr_arm, found, found_seq);
-        }
-    }
+    if (found_here && site && kind != SVC_LOOKUP_MISS && __atomic_load_n(&found->seq, __ATOMIC_ACQUIRE) == found_seq)
+        link_here(site, kind, tr_arm, rip, 0); // what the host does after translating. A link into a block dying just now is as the host's: its entry traps
     return tr_arm;
 }
 
