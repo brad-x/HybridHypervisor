@@ -843,7 +843,7 @@ public final class Engine {
         let c = ctx
         // The translator's tables are one set for the VM. Taken here, in the slow path of a host exit that costs far more.
         let isTranslate = code == Int(HC_TRANSLATE)
-        let translating = isTranslate || code == Int(HC_SMC) || code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL)
+        let translating = isTranslate || code == Int(HC_SMC) || code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL) || code == Int(HC_PI_FORGET)
         var cacheWasReset = false
         var lockHeld = false
         let parFastTranslate = isTranslate && severalVCPUs && (c.pointee.req_a.4 == 0) && tr_par_enabled()
@@ -1000,7 +1000,9 @@ public final class Engine {
                     // Only the source site went away on a flush. The new target can be looked up.
                     tr_hash_insert(view, rip, result.arm)
                 } else if !result.flushed && site != 0 {
-                    if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
+                    if !cacheWasReset { // or the site is in the old cache
+                        if tr_key_moves(result.key) { tr_lookup_tail_from(site, rip, 0) } else { tr_link(site, kind, result.arm, result.key) }
+                    }
                     tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
                 }
             }
@@ -1029,9 +1031,11 @@ public final class Engine {
             gate.leave()
             gate.enter()
         case Int(HC_CALL_TAIL):
-            if !tr_needs_flush() { tr_lookup_tail(c.pointee.req_a.0, c.pointee.req_a.1) }
+            if !tr_needs_flush() { tr_lookup_tail_from(c.pointee.req_a.0, c.pointee.req_a.1, c.pointee.req_a.2) }
         case Int(HC_VIEW_FORGET):
             tr_view_forget(Int32(c.pointee.req_a.0))
+        case Int(HC_PI_FORGET):
+            tr_pi_forget(Int32(c.pointee.req_a.0))
         case Int(HC_VIEW_DROP):
             tr_view_drop(Int32(c.pointee.req_a.0))
         case Int(HC_SYSCALL):

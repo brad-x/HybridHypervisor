@@ -120,6 +120,7 @@ static const char *g_hc_names[32] = {
     [HC_PARK] = "HC_PARK",
     [HC_VIEW_FORGET] = "HC_VIEW_FORGET",
     [HC_CALL_TAIL] = "HC_CALL_TAIL",
+    [HC_PI_FORGET] = "HC_PI_FORGET",
     [HC_CODE_FETCH_RETRY] = "HC_CODE_FETCH_RETRY",
     [HC_APIC_TPR] = "HC_APIC_TPR",
     [HC_VMPORT] = "HC_VMPORT",

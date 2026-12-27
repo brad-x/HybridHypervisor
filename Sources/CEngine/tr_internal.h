@@ -599,7 +599,18 @@ void tr_aot_record_t2_mp(const T2RegionPages *rp, const u8 *const *expected,
                          const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                          const AotCapture *cap);
 
+// The block being emitted holds no address, only offsets from tr_pi_page: see engine_abi.h.
+extern _Thread_local bool tr_pi;
+extern _Thread_local u64 tr_pi_page;
+void tr_pi_movaddr(int rd, u64 offset);
+
 static inline void tr_emit_movimm_gva(int rd, u64 gva, bool force32) {
+    if (__builtin_expect(tr_pi, 0)) {
+        tr_pi_movaddr(rd, gva - tr_pi_page);
+        if (force32)
+            mov_reg(0, rd, rd);
+        return;
+    }
     if (__builtin_expect(tr_aot_active && tr_aot_cap.active, 0)) {
         aot_emit_movimm_gva(&tr_cc, tr_aot_block_start, &tr_aot_cap, rd, gva, force32);
         return;

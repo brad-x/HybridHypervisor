@@ -576,6 +576,9 @@ public final class Tally: @unchecked Sendable {
             "cold 32-bit user blocks: \(t.i386_blocks), of which a cache keyed by frame had \(t.i386_again)\n"
         o +=
             "shared user blocks: \(t.shared_blocks) translated, \(t.shared_found) found by another view, under \(c.shared_dir_count) directories\n"
+        if t.pi_blocks != 0 {
+            o += "position-independent user blocks: \(t.pi_blocks) translated, pages forgotten \(t.pi_pages_forgotten), searched for \(t.pi_pages_searched)\n"
+        }
         o +=
             "view lookup tables emptied: \(t.hash_refills) as full, \(t.hash_forgets) forgetting a shared directory. Code cache resets: \(t.cache_resets), and of its private part \(t.cache_private_resets). Block map rebuilds: \(t.map_rebuilds)\n"
         o += "stopped for another vCPU's exclusive section: \(exclusiveStops.pointee)\n"

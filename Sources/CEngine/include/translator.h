@@ -82,6 +82,8 @@ void tr_translate_post(void);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
 void tr_link(uint64_t site, int kind, uint64_t arm, int key);
+// Whether blocks under this key run at any address: a link to one from elsewhere is a lookup, by the address wanted.
+bool tr_key_moves(int key);
 
 // Installs a lookup entry in the view's indirect-branch table.
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
@@ -97,11 +99,15 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);
 // Empties a view's lookup table, leaving every block alive.
 void tr_view_forget(int view);
+// Takes the pages whose mapping changed out of a view's table, before it runs user code.
+void tr_pi_forget(int view);
 // Forgets a view being reused for another address space: its own blocks and its lookup table.
 void tr_view_drop(int view);
 // Forgets one whole view.
 void tr_flush_all(void);
 void tr_lookup_tail(uint64_t site, uint64_t target);
+// page: 0, or the page | 1 a position-independent block ran at when it came to site.
+void tr_lookup_tail_from(uint64_t site, uint64_t target, uint64_t page);
 // Whether the next translation would need the code cache reset. With several vCPUs that takes them all out of the cache first, and then tr_flush_parked.
 bool tr_needs_flush(void);
 void tr_flush_parked(bool everything);
@@ -122,6 +128,7 @@ typedef struct {
     uint64_t hash_refills, hash_forgets, cache_resets, cache_private_resets;
     uint64_t op_insns[128], op_words[128], exit_words; // cold code by x86 operation, the OP_ numbers in tr_internal.h; exit_words is what follows the last instruction
     uint64_t i386_blocks, i386_again; // cold 32-bit user blocks, and those again_live or again_dead counted
+    uint64_t pi_blocks, pi_pages_forgotten, pi_pages_searched; // position-independent user blocks, and pages taken out of a view's table
     uint64_t shared_blocks, shared_found; // translated into a shared user domain; found there by a view that had not looked before
     // Global translator totals, repeated in each vCPU tally: do not sum across vCPUs. All costs are unscaled sampled nanoseconds.
     uint64_t invalidation_profile_enabled, invalidation_profiled_kills, invalidation_sampled_kills;

@@ -376,6 +376,7 @@ enum {
     HC_CODE_FETCH_RETRY, // a[0] ARM pc, a[1] x86 block entry or 0, a[2] this vCPU's retry count (only the first few are reported)
     HC_APIC_TPR, // a[0] new TPR (bits 7:4): hybrid mode fast-path for CR8/TPR writes without TCG fallback
     HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
+    HC_PI_FORGET, // a[0] view, about to run user code: take the pages in its OFF_PI_CHANGED list out of its lookup table
     HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
 };
 
@@ -636,8 +637,48 @@ typedef struct {
     // Acknowledged hardware IRQ vector + 1 that EL1 could not deliver (e.g. legacy32 task/16-bit gate
     // or non-flat CS/SS) and is handed to the host on HC_FALLBACK. 0 = none. Append-only.
     uint32_t fallback_irq;
-    uint32_t pad_fallback_irq;
+    uint32_t pi_blocks; // position-independent user blocks: ENGINE_PI_ON, ENGINE_PI_CHECK. Read in vCPU 0's
+    // The page a position-independent block runs at, which every way into one sets. Append-only.
+    uint64_t code_page;
+    uint64_t pi_scratch; // holds a register for the length of one address computation
 } EngineCtx;
+// ---- Position-independent user blocks ----
+// User code in a frame that is mapped at more than one address gets blocks that hold no address, only offsets from the page they run at, so that one
+// translation serves every mapping. The two words in front of the entry, and those after a call returns, take that page from x16, which holds the target
+// at every lookup and return. Lookup tables point at them; links inside the page go to the entry and the monitor sets code_page itself.
+// Such a block is never brought back once dead, as a view's table can still name it for a page that has moved on.
+#define ENGINE_KEY_PI 0x50000000u // then the frame, as in ENGINE_KEY_USER_FRAME
+#define ENGINE_KEY_IS_PI(key) (((uint32_t)(key) & 0xF0000000u) == ENGINE_KEY_PI)
+#define ENGINE_PI_ON 1u
+#define ENGINE_PI_CHECK 2u // compare the page with the block's frame at each fault and boundary
+#define ENGINE_PI_ENTER 0x9274CE11u // and x17, x16, #~0xfff
+#define ENGINE_PI_ENTER_END 0xD1400611u // sub x17, x16, #4096: back from a call that was the last thing on its page
+#define ENGINE_PI_STORE (0xF9000000u | (uint32_t)(__builtin_offsetof(EngineCtx, code_page) >> 3) << 10 | 18u << 5 | 17u) // str x17, [x18, #code_page]
+#define ENGINE_PI_ENTRY_WORDS 2u
+_Static_assert(__builtin_offsetof(EngineCtx, pi_scratch) < 32760ULL, "code_page and pi_scratch must fit an LDR immediate");
+// An address in such a block: no canonical address has this top.
+#define ENGINE_PI_TAG 0x5A5AULL
+static inline uint64_t engine_pi_literal(uint64_t offset) { return ENGINE_PI_TAG << 48 | (offset & 0xFFFFFFFFFFFFULL); }
+static inline uint64_t engine_pi_address(uint64_t literal, uint64_t page) {
+    return literal >> 48 == ENGINE_PI_TAG ? page + (uint64_t)((int64_t)(literal << 16) >> 16) : literal;
+}
+// Which frame's position-independent blocks a view's lookup table names at a page, so that a changed mapping can take them out. Under the hash lock.
+#define OFF_PI_PAGES (1018ULL << 20)
+#define PI_PAGES_PER_VIEW 2048u
+#define PI_PAGE_MANY (~0ULL) // more than one page or frame here: look for them all
+_Static_assert(OFF_BLKIDX + BLKIDX_ENTRIES * 32ULL <= OFF_PI_PAGES && OFF_PI_PAGES + MAX_VIEWS * PI_PAGES_PER_VIEW * 8ULL <= OFF_HASH, "the page index runs into its neighbours");
+// Pages whose mapping changed since, per view: how many, then their addresses. Nothing in this view's table is used before it runs user code again, on this
+// vCPU or, once told of the change, on another. So that is when they go, and a process that exits takes its pages apart one by one for nothing.
+#define OFF_PI_CHANGED (1022ULL << 20)
+#define PI_CHANGED_SLOTS 64u // a count above 63: all of them
+_Static_assert(OFF_PI_PAGES + MAX_VIEWS * PI_PAGES_PER_VIEW * 8ULL <= OFF_PI_CHANGED && OFF_PI_CHANGED + MAX_VIEWS * PI_CHANGED_SLOTS * 8ULL <= OFF_HASH, "the changed pages run into their neighbours");
+static inline uint32_t engine_pi_page_slot(uint64_t va) { return (uint32_t)((va >> 12) ^ (va >> 23)) & (PI_PAGES_PER_VIEW - 1u); }
+static inline uint64_t engine_pi_page_entry(uint64_t va, uint32_t key) { return 1ULL << 62 | (va >> 12 & 0x7FFFFFFFFULL) << 26 | (key & 0x3FFFFFFu); }
+static inline void engine_pi_page_note(uint64_t *pages, uint64_t va, uint32_t key) {
+    uint64_t *slot = pages + engine_pi_page_slot(va), entry = engine_pi_page_entry(va, key);
+    if (*slot != entry)
+        *slot = *slot ? PI_PAGE_MANY : entry;
+}
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
     uint64_t seq;

@@ -52,8 +52,9 @@ static void call_x87_monitor(const Insn *in, u32 flags) {
     svc(SVC_X87);
     E(flags | (u32)(in->sub == 8 ? 0xFFFF : in->sub << 8 | in->opc) | (u32)in->seg << 16 | (in->pfx == 0x66 ? 1u << 18 : 0));
     tr_aot_note_gva64_lit(tr_cc);
-    E((u32)in->rip);
-    E((u32)(in->rip >> 32));
+    u64 rip = tr_pi ? engine_pi_literal(in->rip - tr_pi_page) : in->rip;
+    E((u32)rip);
+    E((u32)(rip >> 32));
 }
 
 static void call_monitor(const Insn *in) {
