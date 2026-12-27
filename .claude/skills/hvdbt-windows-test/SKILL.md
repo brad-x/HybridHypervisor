@@ -1,19 +1,19 @@
 ---
 name: hvdbt-windows-test
-description: Test or debug a Windows 11 guest under the hvdbt engine on the test Mac - fresh-overlay boots via qemuctl, the System32 hash check, guest programs, RAM dumps, the binary integrity monitor and its search tools. Use for any Windows-under-engine bug (corruption, BSOD, boot or logon hang) or to check an engine change against Windows.
+description: Test or debug a Windows 11 guest under the hvdbt engine on the test Mac - fresh-overlay boots via vmctl, the System32 hash check, guest programs, RAM dumps, the binary integrity monitor and its search tools. Use for any Windows-under-engine bug (corruption, BSOD, boot or logon hang) or to check an engine change against Windows.
 ---
 
 # hvdbt Windows test
 
 > **Machines and paths.** This names roles, not machines: **the test Mac** (Apple silicon, macOS 27, Xcode 27, reached with `ssh $TEST_MAC`) and **the Intel Mac** (macOS 26, Xcode 26.3, where Claude's shell runs). `$SRC` is where the repositories are checked out, `$BENCH` the engine test bench on the test Mac, `$GLTEST` the GL test directory (test disk images, `run*.sh`, `tools/winid`, a CGWindowList helper that prints window ids) and `$W11D_TOOLS` the Windows debugging tools. Keep your own host names, paths and addresses in your Claude memory or a `CLAUDE.local.md`, not in this repository.
 
-Everything runs on the test Mac (`ssh $TEST_MAC`). Leave the test Mac to these runs: no other heavy work while a batch is going. Always run through qemuctl, with the GUI (the user's real setup: cocoa gl=es, virtio-vga-gl Venus). Never headless, never a hand-rolled QEMU command line.
+Everything runs on the test Mac (`ssh $TEST_MAC`). Leave the test Mac to these runs: no other heavy work while a batch is going. Always run through vmctl, with the GUI (the user's real setup: cocoa gl=es, virtio-vga-gl Venus). Never headless, never a hand-rolled QEMU command line.
 
 ## VMs and base image
 
-| qemuctl VM | Use |
+| VM | Use |
 |---|---|
-| `Windows/w11eng` | The engine. `QEMU_CUSTOM_BINARY` in its vm.yml (in the `VM:` section, e.g. after `HVDBT_ENGINE`) picks the build under test; with none set, qemuctl's installed qemu-hvdbt is used (the normal state). |
+| `Windows/w11eng` | The engine. `QEMU_CUSTOM_BINARY` in its vm.yml (in the `VM:` section, e.g. after `HVDBT_ENGINE`) picks the build under test; with none set, the installed qemu-hvdbt is used (the normal state). |
 | `Windows/w11eng2` | The integrity-monitor build (`qemu-system-x86_64-im`). |
 | `Windows/w11test` | Plain TCG with 2 cores (no forcemulti). Use it for reference data and clean installs. |
 
@@ -25,6 +25,9 @@ Everything runs on the test Mac (`ssh $TEST_MAC`). Leave the test Mac to these r
   2. `hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage`;
   3. `diskutil mount readOnly` the Basic Data partition (macOS reads NTFS natively);
   4. copy the DLLs whose sha256 matches ref.
+
+- The VMs are in `$BENCH/vms` (`QB=dir` picks another folder). The scripts run them with `$BENCH/bin/vmctl` (`VMCTL=path` picks another), a copy of our own, so that updating the installed one doesn't change a test.
+- VMs have no monitor socket. `$W11D_TOOLS/hmp.py VM_DIR "info lapic" "nmi" …` runs monitor commands over QMP.
 
 ## One run: `engrun.sh`
 
@@ -51,7 +54,7 @@ How to read the summary:
 
 ## Reboots and resets: `rebootrun.sh`
 
-`$BENCH/w11test/rebootrun.sh LABEL [N] [VM]`: one qemuctl session on a fresh overlay, then N guest reboots through the agent, waiting `BOOTWAIT` (default 240 s) for the agent each time. It checks the agent really went away, so a reboot that never happened can't pass. On a hang it saves `hangN.png` and registers, or a host sample if the vCPU is frozen in the engine. At the end it records any bugchecks from the session.
+`$BENCH/w11test/rebootrun.sh LABEL [N] [VM]`: one session on a fresh overlay, then N guest reboots through the agent, waiting `BOOTWAIT` (default 240 s) for the agent each time. It checks the agent really went away, so a reboot that never happened can't pass. On a hang it saves `hangN.png` and registers, or a host sample if the vCPU is frozen in the engine. At the end it records any bugchecks from the session.
 - `CRASH=1` bugchecks the guest instead of rebooting it: monitor `nmi` → 0x80 NMI_HARDWARE_FAILURE, and Windows resets at HIGH_LEVEL. It first runs `bcdedit … recoveryenabled no`, `bootstatuspolicy ignoreallfailures` and `reagentc /disable`; without all three, back-to-back crashes land in WinRE "Automatic Repair", which has no agent. Use `BOOTWAIT=300`+ (the crash dump takes time). Killing `wininit.exe` doesn't work: it is a protected process.
 - `TALLY=1` and `VIM_HYBRID_WATCHDOG=1` as for engrun.
 - Batch loops: `fzloop.sh FIRST LAST` (engrun boots `fzN` with TALLY, watchdog, HANGDUMP and a SysWOW64+drivers hash as extra load) and `rbfz.sh` (rebootrun sessions of 12).
@@ -91,13 +94,13 @@ How to read the summary:
 
 ## Looking into the user's own VM (`~/.vmctl/Windows/Windows-11`)
 
-Read-only, through its sockets in the VM directory; never `stop`/`cont` it without asking (`dump-guest-memory` pauses it for ~2 min, 16 GB RAM → 21 GB ELF):
+Read-only, through its QMP socket, with `hmp.py VM_DIR "command"`; never `stop`/`cont` it without asking (`dump-guest-memory` pauses it for ~2 min, 16 GB RAM → 21 GB ELF):
 - Screen: `screendump` is black with virtio-vga-gl. Capture the QEMU window instead: `$GLTEST/tools/winid qemu` → `screencapture -x -o -l ID`.
 - Guest clock and build from KUSER_SHARED_DATA, on a vCPU that maps it (`cpu 0` first): `x /1gx 0xfffff78000000008` (interrupt time, 100 ns since boot), `0x…14` (system time, UTC FILETIME), `0x…320` (tick count), `x /1wx 0xfffff78000000260` (build number). Interrupt time not advancing = frozen guest; going backwards = it rebooted.
 - Disk: `info blockstats` (`idle_time_ns` of disk0); `info virtio-queue-status /machine/peripheral-anon/device[10]/virtio-backend N` against the guest's avail ring (`xp /1hx` at avail+2) and `used_event` (avail + 4 + 2×num) shows lost kicks or unconsumed completions.
 - Network: `netstat -ib` byte counters of `bridge100` twice.
 - A click through QMP (`qmp.sock`, usb-tablet): `input-send-event` with `abs` x/y scaled to 0–32767 over the window's content area, then `btn` down/up. Ask before clicking anything in the user's VM.
-- The guest agent isn't installed there, so `qga.py` hangs: use the monitor.
+- The guest agent isn't installed there, so `qga.py` hangs: use `hmp.py`.
 - Evidence folders so far: `$BENCH/freeze-2026-12-07-w11-eoi`, `freeze-2026-12-07-w11-update` (NTFS deadlock: mem.elf, stacks-all.txt, waits-all.txt, locks.txt), `freeze-2026-12-08-w11-fwhang` (lost reboot: hang-regs.txt, hang-sample.txt).
 
 ## Fault capture build
