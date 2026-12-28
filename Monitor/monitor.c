@@ -1512,6 +1512,12 @@ static bool rep_page_site(u64 pc, bool *movs) {
     return false;
 }
 
+static void pi_check(const BlockEntry *b, u64 pc) {
+    Walk w = x86_walk(c->cr3, c->code_page, 16 | 4, false);
+    if (w.ok && (w.gpa >> 12) != (b->key & (ENGINE_KEY_FP_TRAP - 1)))
+        stop(STOP_MONITOR_FAULT, c->code_page, 0x9151, pc, b->key);
+}
+
 static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
     if (in_rep_stub(pc)) { // inside a rep instruction, called from its block; the loop heads are boundaries
         bool e;
@@ -1520,11 +1526,20 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
                  pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == s + STUB_OFF_REP_PAGE_STOS_HEAD;
         return rip;
     }
+    if (c0->pi_blocks && pc >= PRIV_VA + OFF_CC && pc < PRIV_VA + OFF_CC + CC_SIZE - 4) { // on the way into one, or back into it from a call
+        u32 word = *(const u32 *)pc;
+        if (word == ENGINE_PI_STORE || ((word == ENGINE_PI_ENTER || word == ENGINE_PI_ENTER_END) && ((const u32 *)pc)[1] == ENGINE_PI_STORE)) {
+            *exact = *found = true;
+            return c->x[R_S0];
+        }
+    }
     BlockEntry *b = find_block(pc);
     *exact = false;
     *found = b != 0;
     if (!b)
         return 0;
+    if ((c0->pi_blocks & ENGINE_PI_CHECK) && ENGINE_KEY_IS_PI(b->key) && b->rip >> 48 == ENGINE_PI_TAG)
+        pi_check(b, pc);
     bool is_t2 = (u64)b >= PRIV_VA + OFF_BLOCKS_T2 && (u64)b < PRIV_VA + OFF_PCMAP_T2;
     PcMap *m = (PcMap *)PRIV(is_t2 ? OFF_PCMAP_T2 : OFF_PCMAP) + b->map_off;
     u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
@@ -1536,7 +1551,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
             break;
     }
     *exact = m[best].arm_word == word;
-    return b->rip + m[best].rip_off;
+    return engine_pi_address(b->rip, c->code_page) + m[best].rip_off;
 }
 
 static u64 rip_here(u64 pc) {
@@ -2659,20 +2674,30 @@ static u64 view_lookup(u64 rip) {
             u64 val = __atomic_load_n(&t[h * 2 + 1], __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&t[h * 2], __ATOMIC_RELAXED) != rip)
                 return 0;
-            return val & ~1ULL;
+            val &= ~1ULL;
+            if (c0->pi_blocks && val && *(const u32 *)val == ENGINE_PI_ENTER) // past what sets the page: translate_here does that
+                val += ENGINE_PI_ENTRY_WORDS * 4;
+            return val;
         }
         h = (h + 1) & (HASH_ENTRIES - 1);
     }
-}
-
-static inline void code_changed(u32 *word) {
-    __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" : : "r"(word) : "memory");
 }
 
 static inline bool in_code_cache(u64 pc, u64 len) {
     return (pc >= PRIV_VA + OFF_CC && pc + len <= PRIV_VA + OFF_CC + CC_SIZE) ||
            (pc >= PRIV_VA + OFF_CC2 && pc + len <= PRIV_VA + OFF_CC2 + CC_SIZE);
 }
+
+// Where to enter arm with its x86 address in x16.
+static inline u64 pi_way_in(u64 arm) {
+    const u32 *w = (const u32 *)arm;
+    return c0->pi_blocks && in_code_cache(arm - 8, 8) && w[-1] == ENGINE_PI_STORE && w[-2] == ENGINE_PI_ENTER ? arm - ENGINE_PI_ENTRY_WORDS * 4 : arm;
+}
+
+static inline void code_changed(u32 *word) {
+    __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" : : "r"(word) : "memory");
+}
+
 
 // In Part 0 4-slot ring mode, a newer slot must never permanently direct-branch into an older slot
 // (otherwise recycling the older slot leaves dangling direct B/BL/B.cond instructions in surviving slots).
@@ -2698,16 +2723,19 @@ static inline bool bad_ring_link(u64 site, u64 arm) {
 }
 
 // tr_link, for a target this view already knows, with no way out of the VM. Half of all host calls in a fork loop did only this.
-static void link_here(u64 site, u32 kind, u64 arm) {
+// rip: arm's address. from_page: the page | 1 a position-independent block ran at when it came to site, else 0.
+static void link_here(u64 site, u32 kind, u64 arm, u64 rip, u64 from_page) {
     BlockEntry *from = find_block(site), *to = find_block(arm);
     bool bad_ring = bad_ring_link(site, arm);
-    if (from && to && (from->key != to->key || bad_ring) && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
+    bool other_page = from_page && (rip & ~0xfffULL) != (from_page & ~1ULL); // the same frame twice, side by side
+    if (from && to && (from->key != to->key || bad_ring || other_page) && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
-        c->req_a[1] = to->rip;
+        c->req_a[1] = rip;
+        c->req_a[2] = from_page;
         hostcall(HC_CALL_TAIL);
         return;
     }
-    if (!from || !to || from->key != to->key || bad_ring)
+    if (!from || !to || from->key != to->key || bad_ring || other_page)
         return; // a link is forever, so it may only join blocks of one domain and safe ring generation order
     u32 *s = (u32 *)site, was = *s;
     if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
@@ -2716,7 +2744,8 @@ static void link_here(u64 site, u32 kind, u64 arm) {
     if (d < -(1 << 25) || d >= (1 << 25)) { // out of ±128 MiB reach: install inline lookup tail instead of trapping forever
         if (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC) {
             c->req_a[0] = site;
-            c->req_a[1] = to->rip;
+            c->req_a[1] = rip;
+            c->req_a[2] = from_page;
             hostcall(HC_CALL_TAIL);
         }
         return;
@@ -2937,10 +2966,7 @@ static u32 blkidx_key(const Walk *w, u64 rip) {
 
 // A block the host recorded for this key and rip. A kill takes it out of the index before anything else, so one found here was live
 // at least until the sequence changes. Frames as HC_TRANSLATE gives them.
-static u64 blkidx_find(const Walk *w, u64 rip, u64 *f0, u64 *f1, const BlkIdxEntry **found, u32 *found_seq) {
-    u32 key = blkidx_key(w, rip);
-    if (key == ~0u)
-        return 0;
+static u64 blkidx_find_key(u32 key, u64 rip, u64 *f0, u64 *f1, const BlkIdxEntry **found, u32 *found_seq) {
     const BlkIdxEntry *e = (const BlkIdxEntry *)PRIV(OFF_BLKIDX) + engine_blkidx_slot(key, rip);
     u32 seq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
     if (!seq || (seq & 1))
@@ -2959,15 +2985,25 @@ static u64 blkidx_find(const Walk *w, u64 rip, u64 *f0, u64 *f1, const BlkIdxEnt
     *found_seq = seq;
     return arm;
 }
+static u64 blkidx_find(const Walk *w, u64 rip, u64 *f0, u64 *f1, const BlkIdxEntry **found, u32 *found_seq) {
+    u32 key = blkidx_key(w, rip);
+    if (key == ~0u)
+        return 0;
+    u64 arm = blkidx_find_key(key, rip, f0, f1, found, found_seq);
+    if (!arm && c0->pi_blocks && (key & 0xF0000000u) == ENGINE_KEY_USER_FRAME)
+        arm = blkidx_find_key(key ^ ENGINE_KEY_USER_FRAME ^ ENGINE_KEY_PI, rip & 0xfffULL, f0, f1, found, found_seq);
+    return arm;
+}
 
 // tr_hash_insert, here: under the lock the host takes for its own changes, with the membership bit that lets a kill find this table.
 // Only while the index still has the block: a kill takes it out under this lock first, so the table never gets a block that died.
 static void view_insert_here(u32 view, u64 rip, u64 arm, const BlkIdxEntry *e, u32 seq) {
     BlockEntry *b = find_block(arm);
-    if (!b || b->rip != rip || ((u64)b >= PRIV_VA + OFF_BLOCKS_T2 && (u64)b < PRIV_VA + OFF_PCMAP_T2))
+    bool pi = b && ENGINE_KEY_IS_PI(b->key);
+    if (!b || (pi ? (b->rip & 0xfffULL) != (rip & 0xfffULL) : b->rip != rip) || ((u64)b >= PRIV_VA + OFF_BLOCKS_T2 && (u64)b < PRIV_VA + OFF_PCMAP_T2))
         return; // a tier-2 block has no membership bits: the host's next insert puts it in
     u64 idx = (u64)(b - (BlockEntry *)PRIV(OFF_BLOCKS));
-    bool shared_block = (b->key & ENGINE_KEY_DOMAIN) != 0;
+    bool shared_block = (b->key & ENGINE_KEY_DOMAIN) != 0 && !pi; // a kill leaves the tables that name a position-independent one
     if (shared_block && idx >= BLOCKS_MAX)
         return;
     u32 *lock = (u32 *)PRIV(OFF_HVSHARE), *used = (u32 *)PRIV(OFF_HVSHARE + HVSHARE_SLOTS_USED);
@@ -2981,6 +3017,10 @@ static void view_insert_here(u32 view, u64 rip, u64 arm, const BlkIdxEntry *e, u
             __atomic_thread_fence(__ATOMIC_RELEASE);
         }
         u64 val = arm | (((const u32 *)arm)[1] == 0x10000050u ? 1 : 0);
+        if (pi) {
+            val = arm - ENGINE_PI_ENTRY_WORDS * 4;
+            engine_pi_page_note((u64 *)PRIV(OFF_PI_PAGES) + (u64)view * PI_PAGES_PER_VIEW, rip, b->key);
+        }
         u64 *t = (u64 *)(HASH_ALIAS_VA + (u64)view * HASH_BYTES);
         u32 h;
         __asm__ volatile(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r"(h) : "r"(rip));
@@ -3012,7 +3052,7 @@ static void view_insert_here(u32 view, u64 rip, u64 arm, const BlkIdxEntry *e, u
     __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
 }
 
-static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
+static u64 translate_target(u64 rip, u64 site, u32 kind, bool single) {
     stack_check();
     if (is_legacy32())
         rip = (u32)rip;
@@ -3023,7 +3063,7 @@ again:;
         u64 hit = view_lookup(rip);
         if (hit && in_code_cache(hit, 4) && *(const u32 *)hit != (0xD4000001u | (SVC_DEAD << 5))) {
             if (site && kind)
-                link_here(site, kind, hit);
+                link_here(site, kind, hit, rip, 0);
             return hit;
         }
         if (!site && !kind)
@@ -3239,17 +3279,41 @@ again:;
         single = ++attempts >= 8;
         goto again;
     }
+    if (found_here && (site || kind == SVC_LOOKUP_MISS)) // still locked: a remap from here on finds the entry and takes it out
+        view_insert_here(c->view, rip, tr_arm, found, found_seq);
     mon_unlock();
-    if (found_here) { // what the host does after translating
-        if (kind == SVC_LOOKUP_MISS)
-            view_insert_here(c->view, rip, tr_arm, found, found_seq);
-        else if (site) {
-            if (__atomic_load_n(&found->seq, __ATOMIC_ACQUIRE) == found_seq) // a link into a block dying just now is as the host's: its entry traps
-                link_here(site, kind, tr_arm);
-            view_insert_here(c->view, rip, tr_arm, found, found_seq);
-        }
-    }
+    if (found_here && site && kind != SVC_LOOKUP_MISS && __atomic_load_n(&found->seq, __ATOMIC_ACQUIRE) == found_seq)
+        link_here(site, kind, tr_arm, rip, 0); // what the host does after translating. A link into a block dying just now is as the host's: its entry traps
     return tr_arm;
+}
+
+// Before user code runs in this view again.
+static inline void pi_changed_pages(void) {
+    if (__atomic_load_n((const u64 *)PRIV(OFF_PI_CHANGED) + (u64)c->view * PI_CHANGED_SLOTS, __ATOMIC_ACQUIRE)) {
+        c->req_a[0] = c->view;
+        hostcall(HC_PI_FORGET);
+    }
+}
+
+// What every way back into translated code goes through, so it is where a position-independent block learns its page.
+static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
+    if (!c0->pi_blocks)
+        return translate_target(rip, site, kind, single);
+    if (c->cpl == 3 && !site && !kind) // an entry, not a miss of code that is running: that has a site, which a reset during the call would take away
+        pi_changed_pages();
+    u64 from_page = 0;
+    if (site) {
+        BlockEntry *from = find_block(site);
+        if (from && from->rip >> 48 == ENGINE_PI_TAG)
+            from_page = c->code_page | 1;
+    }
+    if (from_page) // the host knows blocks, not where one runs: it only translates, and the link is made here
+        event_delivered = code_cache_reset = false;
+    u64 arm = translate_target(rip, from_page ? 0 : site, from_page ? SVC_LOOKUP_MISS : kind, single);
+    c->code_page = rip & ~0xfffULL;
+    if (from_page && site && kind != SVC_SINGLE_DONE && !single && !event_delivered && !code_cache_reset)
+        link_here(site, kind, arm, rip, from_page);
+    return arm;
 }
 
 // ---- Page-table writes ----
@@ -6861,9 +6925,9 @@ again:
 }
 
 // ---- SVC dispatch ----
-static inline u64 *lit(u64 elr) { return (u64 *)elr; }
+static inline u64 lit(u64 elr) { return engine_pi_address(*(u64 *)elr, c->code_page); }
 
-static inline u64 next_rip_lit(void) { return *lit(c->elr + 4); } // the fall-through stub's literal after the svc
+static inline u64 next_rip_lit(void) { return lit(c->elr + 4); } // the fall-through stub's literal after the svc
 
 static void x86_ud(void) {
     u64 rip = rip_here(c->elr - 4);
@@ -6994,12 +7058,15 @@ static void do_sysexit(void) {
     c->seg_sel[2] = (u16)(((cs + (op64 ? 40 : 24)) & 0xfffc) | 3);
     c->x[4] = rsp;
     set_mode_ring_fast(3, !op64);
+    if (c0->pi_blocks)
+        pi_changed_pages();
     if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
             me->sysexit_arm && me->sysexit_view == c->view && me->sysexit_rip == rip &&
             me->sysexit_tx_epoch == me->ring_tx_epoch &&
             __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
             *(const u32 *)me->sysexit_arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
         c->elr = me->sysexit_arm;
+        c->code_page = rip & ~0xfffULL;
         return;
     }
     event_delivered = false;
@@ -7039,6 +7106,8 @@ static void do_sysret(void) {
     c->seg_sel[1] = (u16)((op64 ? base + 16 : base) | 3);
     c->seg_sel[2] = (u16)((base + 8) | 3);
     set_mode_ring_fast(3, !op64);
+    if (c0->pi_blocks)
+        pi_changed_pages();
     u32 sr_slot = (u32)((rip ^ (rip >> 4)) & 7u);
     if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
             me->sysret_cache[sr_slot].arm && me->sysret_cache[sr_slot].view == c->view &&
@@ -7047,6 +7116,7 @@ static void do_sysret(void) {
             __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
             *(const u32 *)me->sysret_cache[sr_slot].arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
         c->elr = me->sysret_cache[sr_slot].arm;
+        c->code_page = rip & ~0xfffULL;
         return;
     }
     event_delivered = false;
@@ -9411,7 +9481,7 @@ void mon_sync(void) {
             case SVC_SINGLE_DONE: {
                 // The literal target sits right after the svc. The stub word (elr-4) is what gets patched.
                 u64 stub = c->elr - 4;
-                u64 target = *lit(c->elr);
+                u64 target = lit(c->elr);
                 u64 site = stub;
                 if (n == SVC_CALL)
                     site = c->x[R_LR] - 4;
@@ -9420,7 +9490,7 @@ void mon_sync(void) {
                 break;
             }
             case SVC_LOOKUP_MISS: {
-                u64 target = c->x[R_S0];
+                u64 target = c->x[R_S0], page = c->code_page;
                 event_delivered = false;
                 code_cache_reset = false;
                 u64 arm = translate_here(target, 0, SVC_LOOKUP_MISS, false);
@@ -9429,7 +9499,8 @@ void mon_sync(void) {
                     c->elr = arm;
                     break;
                 }
-                c->x[R_S2] = arm;
+                c->code_page = page; // still in the block that asked, which goes in the way every lookup does
+                c->x[R_S2] = pi_way_in(arm);
                 c->elr = c->x[R_LR];
                 break;
             }
@@ -9474,13 +9545,14 @@ void mon_sync(void) {
                                 ep_before >= 2ULL && ep_before == ep_after && ep_after == vcpu_ep) {
                                 BlockEntry *from = find_block(br_va);
                                 BlockEntry *to = find_block(arm);
+                                u64 into = pi_way_in(arm); // with its address in x16, as after a lookup
                                 bool cpl3_user = ((c->cpl & 3) == 3) && (!c->compat || is_legacy32());
                                 bool same_domain = false;
                                 if (from && to && from->key == to->key) {
                                     same_domain = ((from->key & 0xE0000000u) != 0x60000000u) ||
                                                   ((from->rip & ~0xfffULL) == (to->rip & ~0xfffULL));
                                 }
-                                i64 d = ((i64)arm - (i64)br_va) >> 2;
+                                i64 d = ((i64)into - (i64)br_va) >> 2;
                                 // For CPL=3 64-bit, cross-page KEY_USER_FRAME links are 100% safe because:
                                 // 1) Every hit verifies (target == pic_ent.rip && c->pic_epoch == pic_ent.epoch);
                                 // 2) View unmap/forget/evict bumps view_pic_epoch + vc->pic_epoch;
@@ -9534,7 +9606,7 @@ void mon_sync(void) {
             }
             case SVC_SMC_STALE: {
                 // PI_HOT_SMC inline entry byte/CRC mismatch: kill ONLY this stale block (not the whole page) and re-translate.
-                u64 entry_rip = *lit(c->elr);
+                u64 entry_rip = lit(c->elr);
                 BlockEntry *b = find_block(c->elr - 4);
                 if (b) {
                     c->req_a[0] = b->rip;
@@ -9558,6 +9630,15 @@ void mon_sync(void) {
                 u64 rip = rip_here(entry);
                 event_delivered = false;
                 code_cache_reset = false;
+                const BlockEntry *died = c0->pi_blocks ? find_block(entry) : 0;
+                if (died && ENGINE_KEY_IS_PI(died->key)) {
+                    // Other views may still name this one, for a page that is something else by now: it goes on trapping. The first level forgets it.
+                    u64 *l1 = (u64 *)(PRIV_VA + OFF_FEX_L1 + (u64)cpu_index() * FEX_L1_BYTES) + ((rip ^ (rip >> 4)) & (FEX_L1_ENTRIES - 1)) * 2;
+                    if (l1[1] == rip)
+                        l1[1] = 0;
+                    c->elr = translate_here(rip, 0, SVC_LOOKUP_MISS, false);
+                    break;
+                }
                 u64 arm = translate_here(rip, from_fex ? 0 : entry, from_fex ? SVC_LOOKUP_MISS : SVC_DIRECT, false);
                 if (from_fex && !event_delivered && !code_cache_reset && arm && arm != entry - 12 &&
                     *(const u32 *)(arm + 4) == 0x10000050u) {

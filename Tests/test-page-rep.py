@@ -121,6 +121,7 @@ static Walk x86_walk(u64 cr3,u64 va,u32 access,bool set_ad){
 }
 static u64 rip_here(u64 pc){CHECK(pc==head);return 0x123456;}
 static bool retry_unknown_code_fetch(void){CHECK(0);return false;}
+static u32 cpu_index(void) { return 0; }
 static u64 translate_here(u64 rip,u64 site,u32 kind,bool single){
  CHECK(rip==c->irq_shadow_rip&&site==head&&kind==SVC_DIRECT&&!single);return head+256;
 }

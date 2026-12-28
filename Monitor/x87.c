@@ -1381,7 +1381,7 @@ static void x87_flush_fast_cache(void) {
 static void x87_op(void) {
     x87_flush_fast_cache();
     u32 lit0 = *(u32 *)c->elr, op = lit0 & 0xFFFF;
-    u64 rip = *(u64 *)(c->elr + 4);
+    u64 rip = engine_pi_address(*(u64 *)(c->elr + 4), c->code_page);
     engine_profile_x87_helper(c,op);
     if (op == 0xFFFF) { // fwait
         if ((c->cr0 & 0xA) == 0xA) {
