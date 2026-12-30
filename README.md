@@ -1,15 +1,32 @@
 # HybridHypervisor
 
-The x86 engine from [nfzerox/VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon)
-(`Source/HybridHypervisor`), split out with its history so QEMU can be built
-against it without fetching the whole app.
+An engine that runs x86 guests on Apple silicon Macs. This is the version that our QEMU is built with, in the [vmctl](https://git.brad-x.com/brad/vmctl) app and in the `qemu-hvdbt` packages for Homebrew and MacPorts.
 
-`main` follows upstream. The `hvdbt` branch carries the changes used by the
-`qemu-hvdbt` Homebrew formula and MacPorts port.
+## Credits
 
-Build the static library QEMU links against:
+- **[nfzerox](https://github.com/nfzerox)** created the engine for [VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon), where it's in `Source/HybridHypervisor`.
+- **[AotianNeo](https://github.com/AotianNeo)** develops it further in [a fork of that project](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon). This repository is based on that version.
 
-    ./build.sh release --library-only
+We split the engine out so that QEMU can be built with it without fetching the whole app. `main` has their engine plus our fixes, and it takes over newer changes from both projects. We've sent several of our fixes back to AotianNeo's.
 
-then configure QEMU (with the hvdbt patch series) using
-`-Dhvdbt_engine=/path/to/this/checkout`.
+The engine contains parts of [box64](https://github.com/ptitSeb/box64) and [Zydis](https://github.com/zyantific/zydis), in `Sources/CEngine/third_party`.
+
+## Build
+
+On a Mac with Xcode, build the static library that QEMU links to:
+
+```sh
+./build.sh release --library-only
+```
+
+QEMU needs our changes to work with the engine. They're in [brad/qemu](https://git.brad-x.com/brad/qemu), and `HVDBT.md` there explains them. Configure it with the path of this checkout:
+
+```sh
+./configure --target-list=x86_64-softmmu --hvdbt-engine=/path/to/HybridHypervisor
+```
+
+The packages build from tags named `hvdbt-YYYY.MM.DD`.
+
+## Licence
+
+The engine is under the [MIT licence](LICENSE). box64 and Zydis have their own licence files in their folders.
