@@ -139,6 +139,7 @@ check_same corpus-O3 t_corpus_O3
 check_same corpus-Os t_corpus_Os
 check_same corpus-ssse3 t_corpus_ssse3
 "$engine" "$images/t_vex" > /dev/null && echo "pass avx/avx2/fma3/f16c/sse4/mmx/gather" || { echo "FAIL avx/avx2/fma3/f16c/sse4/mmx/gather"; fail=1; }
+python3 "$here/test-rmap-reclaim.py" > /dev/null && echo "pass room in the reverse map" || { echo "FAIL room in the reverse map"; fail=1; }
 python3 "$here/test-align-checks.py" > /dev/null && echo "pass alignment faults of SSE and AVX operands" || { echo "FAIL alignment faults"; fail=1; }
 links=$(mktemp -d "${TMPDIR:-/tmp}/engine-links.XXXXXX") || exit 1
 if xcrun clang -O2 -march=armv8.5-a+crc -Wl,-dead_strip -I"$here/../Sources/CEngine" -I"$here/../Sources/CEngine/include" \
