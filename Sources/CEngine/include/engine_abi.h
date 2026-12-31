@@ -665,6 +665,8 @@ static inline uint64_t engine_pi_literal(uint64_t offset) { return ENGINE_PI_TAG
 static inline uint64_t engine_pi_address(uint64_t literal, uint64_t page) {
     return literal >> 48 == ENGINE_PI_TAG ? page + (uint64_t)((int64_t)(literal << 16) >> 16) : literal;
 }
+// Whether a block made for block_rip is the one for target. A position-independent one is, on any page.
+static inline int engine_block_is_at(uint64_t block_rip, uint64_t target) { return engine_pi_address(block_rip, target & ~0xFFFULL) == target; }
 // Which frame's position-independent blocks a view's lookup table names at a page, so that a changed mapping can take them out. Under the hash lock.
 #define OFF_PI_PAGES (1018ULL << 20)
 #define PI_PAGES_PER_VIEW 2048u

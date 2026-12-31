@@ -9988,6 +9988,7 @@ typedef struct {
     u8 part;
     bool compat;
     bool valid;
+    u32 entry_word;
 } BlockInfo;
 
 static BlockInfo block_info_at(u32 word) {
@@ -10016,6 +10017,7 @@ static BlockInfo block_info_at(u32 word) {
                     bi.part = (u8)part;
                     bi.compat = m->compat;
                     bi.valid = true;
+                    bi.entry_word = m->entry_word;
                     return bi;
                 }
             }
@@ -10031,6 +10033,7 @@ static BlockInfo block_info_at(u32 word) {
     bi.part = word >= CC_PART2_WORD ? 1U : 0U;
     bi.compat = hb->compat;
     bi.valid = true;
+    bi.entry_word = hb->entry_word;
     return bi;
 }
 
@@ -10140,22 +10143,25 @@ void tr_lookup_tail_from(uint64_t site, uint64_t target, uint64_t page) {
 
 bool tr_key_moves(int key) { return key_is_pi(key); }
 
-void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
+void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target) {
     tr_pi = false; // this thread's last translation may have been one; the monitor links those itself
     u32 *s = cc_host(site);
     // A link is forever, so it may only join blocks of one domain and safe ring generation order.
     BlockInfo from = block_info_at((u32)(s - cc_base));
     u32 was = *s;
     BlockInfo to = block_info_at((u32)(cc_host(arm) - cc_base));
-    bool bad_ring_order = p0_ring_enabled && from.valid && to.valid && from.part == 0 && to.part == 0 &&
+    // What site and arm were may be gone, or a dead block's entry may have come back: then the code runs on as it is, without a link.
+    bool still_a_site = kind == SVC_CALL ? (was & 0xFC000000u) == 0x94000000u : (was & 0xFFE0001Fu) == 0xD4000001u;
+    if (site == arm || !still_a_site || !to.valid || cc_base + to.entry_word != cc_host(arm) || !engine_block_is_at(to.rip, target))
+        return;
+    bool bad_ring_order = p0_ring_enabled && from.valid && from.part == 0 && to.part == 0 &&
                           p0_slot_gen[from.p0_slot] > p0_slot_gen[to.p0_slot];
     if (from.valid && ((int)from.view != key || bad_ring_order) &&
         (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
-        if (to.valid)
-            tr_lookup_tail(site, to.rip);
+        tr_lookup_tail(site, to.rip);
         return;
     }
-    if (!from.valid || (int)from.view != key || site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u))
+    if (!from.valid || (int)from.view != key)
         return;
     i64 d = ((i64)arm - (i64)site) >> 2;
     if (d < -(1 << 25) || d >= (1 << 25)) {

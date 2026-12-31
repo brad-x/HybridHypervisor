@@ -215,6 +215,13 @@ _mon_fp_save:
     stp q12, q13, [x0, #192]
     stp q14, q15, [x0, #224]
     ret
+    .globl _mon_fp_restore_low8
+_mon_fp_restore_low8:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ret
     .globl _mon_fp_restore
 _mon_fp_restore:
     ldp q0, q1, [x0, #0]

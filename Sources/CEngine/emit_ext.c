@@ -5409,6 +5409,15 @@ void emit_ext(const Insn *in, int live) {
         case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_VMOVNTDQA:
         case ZYDIS_MNEMONIC_VMOVNTPS: case ZYDIS_MNEMONIC_VMOVNTPD:
         case ZYDIS_MNEMONIC_VLDDQU: {
+            bool aligned = mnem != ZYDIS_MNEMONIC_VMOVUPS && mnem != ZYDIS_MNEMONIC_VMOVUPD && mnem != ZYDIS_MNEMONIC_VMOVDQU && mnem != ZYDIS_MNEMONIC_VLDDQU;
+            if (aligned && in->memop && tr_precise_flags) { // #GP(0) unless aligned to its size; left out in the fast mode, as for legacy SSE
+                int bits = ex->op_bytes[0] == 32 ? 5 : 4;
+                if (!tr_alignment_known(in, bits)) {
+                    ubfx(1, S0, addr_reg(in), 0, bits);
+                    cbz(0, 1, S0, 2);
+                    svc(SVC_GP0);
+                }
+            }
             if (ex->op_type[0] == EXT_OP_VEC) {
                 u8 vbytes = ex->op_bytes[0];
                 int d = ex->op_reg[0];

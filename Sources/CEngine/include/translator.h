@@ -81,7 +81,8 @@ int tr_translate_commit(TrResult *out);
 void tr_translate_post(void);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
-void tr_link(uint64_t site, int kind, uint64_t arm, int key);
+// target is the guest address wanted: no link is made if arm isn't the entry of a block for it (any more).
+void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target);
 // Whether blocks under this key run at any address: a link to one from elsewhere is a lookup, by the address wanted.
 bool tr_key_moves(int key);
 
