@@ -1960,7 +1960,10 @@ static void do_fx(bool save) {
     if (rfbm & 2) {
         if (!(xstate_bv & 2))
             memset(area + 160, 0, 256);
-        mon_fp_restore(area + 160);
+        if (c->compat) // 32-bit code has xmm0 to xmm7, and leaves the others alone
+            mon_fp_restore_low8(area + 160);
+        else
+            mon_fp_restore(area + 160);
         if (c->mon_fp_mode & MON_FP_RES_X87)
             c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }

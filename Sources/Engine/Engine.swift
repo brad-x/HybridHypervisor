@@ -1011,7 +1011,7 @@ public final class Engine {
                     tr_hash_insert(view, rip, result.arm)
                 } else if !result.flushed && site != 0 {
                     if !cacheWasReset { // or the site is in the old cache
-                        if tr_key_moves(result.key) { tr_lookup_tail_from(site, rip, 0) } else { tr_link(site, kind, result.arm, result.key) }
+                        if tr_key_moves(result.key) { tr_lookup_tail_from(site, rip, 0) } else { tr_link(site, kind, result.arm, result.key, rip) }
                     }
                     tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
                 }

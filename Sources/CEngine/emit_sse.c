@@ -167,6 +167,13 @@ static bool aligned_already(const Insn *in, int bits) {
     return false;
 }
 
+// Whether the operand is aligned to 1 << bits: by its address, or as this block has checked already. If not, the caller has to check.
+bool tr_alignment_known(const Insn *in, int bits) {
+    if (in->riprel) // address-size truncation keeps the low bits
+        return !in->seg && !((in->next + (u64)in->disp) & ((1ULL << bits) - 1));
+    return aligned_already(in, bits);
+}
+
 static Addr mem16(const Insn *in, bool check) {
     if (!check || !tr_precise_flags)
         return addr_prepare(in, 16);

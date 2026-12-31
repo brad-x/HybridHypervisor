@@ -482,6 +482,7 @@ void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: drop block-local 16-byte alignment tracking
 void sse_mmx_cache_reset(void); // emit_sse.c: reset resident MMX cache across targets/x87/SSE/exits
 bool tr_alignment_keeps(const Insn *in);
+bool tr_alignment_known(const Insn *in, int bits);
 bool ext_insn_keeps_gprs(const Insn *in);
 // S0 holds the guest MXCSR. Masked values (the Geekbench case) write FPCR/FPSR
 // here; a reserved bit or an unmasked exception still takes the monitor SVC.

@@ -20,6 +20,7 @@ register EngineCtx *c __asm__("x18");
 void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
+void mon_fp_restore_low8(void *);
 void mon_t2_read_pool(void *);
 void mon_x87_t2_read_scratch(void *);
 void mon_x87_spill(void *);
@@ -2617,10 +2618,16 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
     if (writable && (pi & (PI_CODE | PI_PT)))
         writable = false;
     pte |= writable ? AP_RW : AP_RO;
-    if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
+    if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
         rmap_remove(old & PTE_ADDR, slot);
+    if ((old & 1) && (old & PTE_ADDR) != gpa) { // Arm's break-before-make: a valid entry must be gone everywhere before it points elsewhere
+        *slot = old & PTE_X_MARK;
+        tlbi_va(view_asid((u32)(v - views)), va);
+    }
     bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
     *slot = pte;
+    if (was_rw && !writable) // or a vCPU goes on writing to a page that is code or a page table by now
+        tlbi_va(view_asid((u32)(v - views)), va);
     if (writable && !was_rw && gpa < c->ram_size && !(pi & PI_DIRECT)) // nothing write-protects these, and there can be far more than rmap holds
         rmap_add(gpa, slot);
     return slot;
@@ -2765,20 +2772,22 @@ static inline bool bad_ring_link(u64 site, u64 arm) {
 // rip: arm's address. from_page: the page | 1 a position-independent block ran at when it came to site, else 0.
 static void link_here(u64 site, u32 kind, u64 arm, u64 rip, u64 from_page) {
     BlockEntry *from = find_block(site), *to = find_block(arm);
+    u32 *s = (u32 *)site, was = *s;
+    // As in tr_link: what site and arm were may be gone, or a dead block's entry may have come back.
+    bool still_a_site = kind == SVC_CALL ? (was & 0xFC000000u) == 0x94000000u : (was & 0xFFE0001Fu) == 0xD4000001u;
+    if (site == arm || !still_a_site || !to || PRIV_VA + OFF_CC + (u64)to->arm_off * 4 != arm || !engine_block_is_at(to->rip, rip))
+        return;
     bool bad_ring = bad_ring_link(site, arm);
     bool other_page = from_page && (rip & ~0xfffULL) != (from_page & ~1ULL); // the same frame twice, side by side
-    if (from && to && (from->key != to->key || bad_ring || other_page) && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
+    if (from && (from->key != to->key || bad_ring || other_page) && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
         c->req_a[1] = rip;
         c->req_a[2] = from_page;
         hostcall(HC_CALL_TAIL);
         return;
     }
-    if (!from || !to || from->key != to->key || bad_ring || other_page)
+    if (!from || from->key != to->key || bad_ring || other_page)
         return; // a link is forever, so it may only join blocks of one domain and safe ring generation order
-    u32 *s = (u32 *)site, was = *s;
-    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
-        return;
     i64 d = ((i64)arm - (i64)site) >> 2;
     if (d < -(1 << 25) || d >= (1 << 25)) { // out of ±128 MiB reach: install inline lookup tail instead of trapping forever
         if (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC) {
@@ -4828,9 +4837,15 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
             }
         }
         u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | (writable ? AP_RW : AP_RO);
-        if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
+        if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
             rmap_remove(old & PTE_ADDR, slot);
+        if ((old & 1) && (old & PTE_ADDR) != gpa) { // break before make, as in shadow_install
+            *slot = old & PTE_X_MARK;
+            tlbi_va(view_asid(vi), far);
+        }
         *slot = pte;
+        if (was_rw && !writable)
+            tlbi_va(view_asid(vi), far);
         if (need_rmap && !was_rw) {
             rmap_insert_node(gpa, slot, rnode);
             rnode = 0;
@@ -6120,6 +6135,10 @@ static void handle_data_abort(bool lower) {
         if ((old & 1) && (old & PTE_CONT)) {
             break_cont_group(slot, &desc[pool_index(slot)], true);
             old = *slot;
+        }
+        if ((old & 1) && (old & PTE_ADDR) != (w.gpa & ~0xfffULL)) { // break before make, as in shadow_install
+            *slot = old & PTE_X_MARK;
+            tlbi_va(view_asid(c->view), far);
         }
         *slot = (w.gpa & ~0xfffULL) | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | AP_RW;
         tlbi_va(view_asid(c->view), far);

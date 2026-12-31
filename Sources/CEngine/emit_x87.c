@@ -3848,7 +3848,7 @@ u32 *emit_fx_inline(bool save, bool wide) {
             ubfx(0, top, top, 0, 3);
         }
     }
-    for (u32 i = 0; i < 16; i++)
+    for (u32 i = 0; i < (tr_compat ? 8u : 16u); i++) // 32-bit code leaves xmm8 to xmm15 alone
         E((save ? STR_Q : LDR_Q) | (10 + i) << 10 | (u32)S0 << 5 | i);
     if (!save) {
         movimm(S4, 6);
