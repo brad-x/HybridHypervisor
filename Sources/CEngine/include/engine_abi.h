@@ -641,6 +641,9 @@ typedef struct {
     // The page a position-independent block runs at, which every way into one sets. Append-only.
     uint64_t code_page;
     uint64_t pi_scratch; // holds a register for the length of one address computation
+    uint32_t rmap_limit; // reverse map nodes, 0 for all of them; tests shrink it. Append-only.
+    uint32_t rmap_limit_pad;
+    uint64_t stat_rmap_reclaim; // times that old views went because the reverse map ran low
 } EngineCtx;
 // ---- Position-independent user blocks ----
 // User code in a frame that is mapped at more than one address gets blocks that hold no address, only offsets from the page they run at, so that one
