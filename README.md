@@ -1,6 +1,6 @@
 # HybridHypervisor
 
-An engine that runs x86 guests on Apple silicon Macs. This is the version that our QEMU is built with, in the [vmctl](https://git.brad-x.com/brad/vmctl) app and in the `qemu-hvdbt` packages for Homebrew and MacPorts.
+An engine that runs x86 guests on Apple silicon Macs. This is the version that our QEMU is built with, in the [vmctl](https://github.com/brad-x/vmctl) app and in the `qemu-hvdbt` packages for Homebrew and MacPorts.
 
 ## Credits
 
@@ -19,7 +19,7 @@ On a Mac with Xcode, build the static library that QEMU links to:
 ./build.sh release --library-only
 ```
 
-QEMU needs our changes to work with the engine. They're in [brad/qemu](https://git.brad-x.com/brad/qemu), and `HVDBT.md` there explains them. Configure it with the path of this checkout:
+QEMU needs our changes to work with the engine. They're in [brad-x/qemu](https://github.com/brad-x/qemu), and `HVDBT.md` there explains them. Configure it with the path of this checkout:
 
 ```sh
 ./configure --target-list=x86_64-softmmu --hvdbt-engine=/path/to/HybridHypervisor
