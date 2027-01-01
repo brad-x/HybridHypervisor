@@ -2029,7 +2029,7 @@ static void rmap_reclaim(void) {
     c->stat_rmap_reclaim++;
     zap_why = KILL_RECLAIM;
     while (rmap_nodes_free() < high)
-        if (view_evict() == MAX_VIEWS)
+        if (view_evict() == MAX_VIEWS && !keepers_release_stale())
             break;
     if (rmap_nodes_free() < low)
         shadow_drop_all();
@@ -2379,6 +2379,8 @@ static void reset_my_return_stacks(void) {
             me->rs_saved[i] = view_rs_top(i);
             *(u64 *)view_rs_top(i) = ~0ULL;
         }
+    if (!c->rs_top) // mon_init has to find a view first, and may evict others for it
+        return;
     if (c->x[R_FS] == (u64)c + 32768ULL) {
         *(u64 *)((u8 *)c + 36864 + 8) = c->rs_top;
         c->x[25] = c->rs_top;
